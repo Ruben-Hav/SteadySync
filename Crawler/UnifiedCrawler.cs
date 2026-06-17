@@ -7,7 +7,6 @@ using System.Threading;
 using System.Threading.Tasks;
 using SteadySync.Config;
 using SteadySync.Queue;
-using SteadySync.Tray;
 
 namespace SteadySync.Crawler;
 
@@ -20,16 +19,28 @@ public class UnifiedCrawler
         _ignore = ignore;
     }
 
-    public async IAsyncEnumerable<SyncTask> CrawlAsync(string localBase, string remoteBase, Action<string> onFolderScan, [EnumeratorCancellation] CancellationToken cancellationToken = default)
+    public async IAsyncEnumerable<SyncTask> CrawlAsync(
+        string localBase, 
+        string remoteBase, 
+        Action<string> onFolderScan,
+        HashSet<string> processedDirs,
+        Action<HashSet<string>> onCheckpoint,
+        [EnumeratorCancellation] CancellationToken cancellationToken = default)
     {
         var stack = new Stack<(string Local, string Remote)>();
         stack.Push((localBase, remoteBase));
+        int filesSinceCheckpoint = 0;
 
         while (stack.Count > 0)
         {
             if (cancellationToken.IsCancellationRequested) yield break;
 
             var (currentLocal, currentRemote) = stack.Pop();
+
+            // Skip directories already processed in a previous run
+            if (processedDirs.Contains(currentLocal))
+                continue;
+
             onFolderScan(currentLocal);
 
             string[] localFiles = Array.Empty<string>();
@@ -59,23 +70,30 @@ public class UnifiedCrawler
             var localFilesMap = localFiles.Where(f => !ShouldIgnore(f)).ToDictionary(Path.GetFileName, StringComparer.OrdinalIgnoreCase);
             var remoteFilesMap = remoteFiles.Where(f => !ShouldIgnore(f)).ToDictionary(Path.GetFileName, StringComparer.OrdinalIgnoreCase);
 
+            // Only yield files that actually need syncing (identity check inline)
             foreach (var kvp in localFilesMap)
             {
                 var fileName = kvp.Key;
                 var lPath = kvp.Value;
-                var rPath = Path.Combine(currentRemote, fileName);
+                var rPath = Path.Combine(currentRemote, fileName!);
 
-                yield return new SyncTask(lPath, rPath, SyncAction.Upload);
+                if (!IsIdentical(lPath, rPath))
+                {
+                    yield return new SyncTask(lPath, rPath, SyncAction.Upload);
+                    filesSinceCheckpoint++;
+                }
             }
 
+            // Delete remote files that no longer exist locally
             foreach (var kvp in remoteFilesMap)
             {
                 var fileName = kvp.Key;
                 var rPath = kvp.Value;
                 
-                if (!localFilesMap.ContainsKey(fileName))
+                if (!localFilesMap.ContainsKey(fileName!))
                 {
-                    yield return new SyncTask(Path.Combine(currentLocal, fileName), rPath, SyncAction.Delete);
+                    yield return new SyncTask(Path.Combine(currentLocal, fileName!), rPath, SyncAction.Delete);
+                    filesSinceCheckpoint++;
                 }
             }
 
@@ -86,9 +104,9 @@ public class UnifiedCrawler
             {
                 var dirName = kvp.Key;
                 var lDir = kvp.Value;
-                var rDir = Path.Combine(currentRemote, dirName);
+                var rDir = Path.Combine(currentRemote, dirName!);
 
-                if (!remoteDirsMap.ContainsKey(dirName))
+                if (!remoteDirsMap.ContainsKey(dirName!))
                 {
                     yield return new SyncTask(lDir, rDir, SyncAction.Upload);
                 }
@@ -100,47 +118,43 @@ public class UnifiedCrawler
             {
                 var dirName = kvp.Key;
                 var rDir = kvp.Value;
-                if (!localDirsMap.ContainsKey(dirName))
+                if (!localDirsMap.ContainsKey(dirName!))
                 {
-                    yield return new SyncTask(Path.Combine(currentLocal, dirName), rDir, SyncAction.Delete);
+                    yield return new SyncTask(Path.Combine(currentLocal, dirName!), rDir, SyncAction.Delete);
                 }
             }
+
+            // Mark this directory as fully processed
+            processedDirs.Add(currentLocal);
+
+            // Checkpoint every 1000 files
+            if (filesSinceCheckpoint >= 1000)
+            {
+                onCheckpoint(processedDirs);
+                filesSinceCheckpoint = 0;
+            }
+        }
+    }
+
+    private bool IsIdentical(string localPath, string remotePath)
+    {
+        try
+        {
+            if (!File.Exists(remotePath)) return false;
+
+            var li = new FileInfo(localPath);
+            var ri = new FileInfo(remotePath);
+
+            return li.Length == ri.Length && li.LastWriteTimeUtc == ri.LastWriteTimeUtc;
+        }
+        catch
+        {
+            return false; // if we can't check, assume not identical and re-sync
         }
     }
 
     private bool ShouldIgnore(string path)
     {
-        var name = Path.GetFileName(path);
-        if (name.Equals(".steadysync_id", StringComparison.OrdinalIgnoreCase)) return true;
-        
-        foreach (var dir in _ignore.Directories)
-        {
-            if (path.Contains(Path.DirectorySeparatorChar + dir + Path.DirectorySeparatorChar) || path.EndsWith(Path.DirectorySeparatorChar + dir))
-                return true;
-        }
-
-        foreach (var pattern in _ignore.FilePatterns)
-        {
-            if (MatchesPattern(name, pattern)) return true;
-        }
-
-        return false;
-    }
-
-    private bool MatchesPattern(string text, string pattern)
-    {
-        if (pattern.StartsWith("*") && pattern.EndsWith("*"))
-        {
-            return text.Contains(pattern.Trim('*'), StringComparison.OrdinalIgnoreCase);
-        }
-        if (pattern.StartsWith("*"))
-        {
-            return text.EndsWith(pattern.Trim('*'), StringComparison.OrdinalIgnoreCase);
-        }
-        if (pattern.EndsWith("*"))
-        {
-            return text.StartsWith(pattern.Trim('*'), StringComparison.OrdinalIgnoreCase);
-        }
-        return string.Equals(text, pattern, StringComparison.OrdinalIgnoreCase);
+        return SteadySync.Security.IgnoreHelper.ShouldIgnore(path, _ignore);
     }
 }

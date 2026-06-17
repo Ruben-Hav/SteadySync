@@ -13,28 +13,33 @@ public class FileChangeWatcher : IDisposable
     private readonly Action<string> _logError;
     private readonly System.Threading.Timer _debounceTimer;
     private readonly ConcurrentDictionary<string, SyncAction> _pending = new(StringComparer.OrdinalIgnoreCase);
+    private readonly SteadySync.Config.IgnoreConfig _ignore;
 
-    public FileChangeWatcher(string path, UploadQueue queue, Action<string> logError)
+    public FileChangeWatcher(string path, UploadQueue queue, SteadySync.Config.IgnoreConfig ignore, Action<string> logError)
     {
         _queue = queue;
+        _ignore = ignore;
         _logError = logError;
 
         _watcher = new FileSystemWatcher(path)
         {
             NotifyFilter = NotifyFilters.LastWrite | NotifyFilters.FileName | NotifyFilters.DirectoryName,
-            IncludeSubdirectories = true
+            IncludeSubdirectories = true,
+            InternalBufferSize = 65536 // 64 KB to prevent buffer overflow during bulk copies
         };
 
         _watcher.Created += (s, e) => QueueEvent(e.FullPath, SyncAction.Upload);
         _watcher.Changed += (s, e) => QueueEvent(e.FullPath, SyncAction.Upload);
         _watcher.Renamed += (s, e) => QueueEvent(e.FullPath, SyncAction.Upload);
         _watcher.Deleted += (s, e) => QueueEvent(e.FullPath, SyncAction.Delete);
+        _watcher.Error += (s, e) => _logError($"[WATCHER] Buffer overflow — events may have been lost. The background crawler will catch up.");
         
         _debounceTimer = new System.Threading.Timer(DrainQueue, null, Timeout.Infinite, Timeout.Infinite);
     }
 
     private void QueueEvent(string path, SyncAction action)
     {
+        if (SteadySync.Security.IgnoreHelper.ShouldIgnore(path, _ignore)) return;
         _pending[path] = action;
         _debounceTimer.Change(1000, Timeout.Infinite);
     }

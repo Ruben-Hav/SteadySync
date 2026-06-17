@@ -1,58 +1,61 @@
 using System;
+using System.Collections.Generic;
 using System.IO;
-using System.Text.Json;
-using System.Text.Json.Serialization;
 
 namespace SteadySync.State;
 
-public class SyncState
-{
-    [JsonPropertyName("cursor")]
-    public string? Cursor { get; set; }
-    
-    [JsonPropertyName("updated_at")]
-    public DateTime UpdatedAt { get; set; }
-}
-
 public class StateManager
 {
-    private readonly string _statePath;
+    private readonly string _checkpointPath;
+    private readonly object _lock = new();
 
-    public StateManager(string statePath)
+    public StateManager(string appDataFolder)
     {
-        _statePath = statePath;
+        _checkpointPath = Path.Combine(appDataFolder, "checkpoint.txt");
     }
 
-    public SyncState? Load()
+    public HashSet<string> LoadCheckpoint()
     {
-        if (!File.Exists(_statePath)) return null;
-
+        var set = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         try
         {
-            var json = File.ReadAllText(_statePath);
-            return JsonSerializer.Deserialize<SyncState>(json, new JsonSerializerOptions
+            if (File.Exists(_checkpointPath))
             {
-                PropertyNameCaseInsensitive = true
-            });
+                foreach (var line in File.ReadAllLines(_checkpointPath))
+                {
+                    if (!string.IsNullOrWhiteSpace(line))
+                        set.Add(line);
+                }
+            }
         }
-        catch
+        catch { /* corrupted checkpoint, start fresh */ }
+        return set;
+    }
+
+    public void SaveCheckpoint(HashSet<string> processedDirs)
+    {
+        lock (_lock)
         {
-            return null; // Corrupted state, start fresh
+            try
+            {
+                var tmp = _checkpointPath + ".tmp";
+                File.WriteAllLines(tmp, processedDirs);
+                File.Move(tmp, _checkpointPath, overwrite: true);
+            }
+            catch { }
         }
     }
 
-    public void Save(string path)
+    public void ClearCheckpoint()
     {
-        var state = new SyncState
+        lock (_lock)
         {
-            Cursor = path,
-            UpdatedAt = DateTime.UtcNow
-        };
-
-        var json = JsonSerializer.Serialize(state, new JsonSerializerOptions { WriteIndented = true });
-        var tmp = _statePath + ".tmp";
-        
-        File.WriteAllText(tmp, json);
-        File.Move(tmp, _statePath, overwrite: true);
+            try
+            {
+                if (File.Exists(_checkpointPath))
+                    File.Delete(_checkpointPath);
+            }
+            catch { }
+        }
     }
 }

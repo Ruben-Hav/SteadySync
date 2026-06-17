@@ -9,5 +9,8 @@ public class UploadQueue
         FullMode = BoundedChannelFullMode.DropOldest
     });
 
-    public Channel<SyncTask> SlowCrawl { get; } = Channel.CreateUnbounded<SyncTask>();
+    public Channel<SyncTask> SlowCrawl { get; } = Channel.CreateBounded<SyncTask>(new BoundedChannelOptions(100)
+    {
+        FullMode = BoundedChannelFullMode.Wait
+    });
 }

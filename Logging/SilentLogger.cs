@@ -3,15 +3,21 @@ using System.IO;
 
 namespace SteadySync.Logging;
 
-public class SilentLogger
+public class SilentLogger : IDisposable
 {
     private readonly string _logPath;
+    private StreamWriter? _writer;
     private readonly object _lock = new();
 
     public SilentLogger(string logPath)
     {
         _logPath = logPath;
         RotateIfNecessary();
+        try
+        {
+            _writer = new StreamWriter(logPath, append: true) { AutoFlush = false };
+        }
+        catch { }
     }
 
     public void Log(string message)
@@ -20,7 +26,8 @@ public class SilentLogger
         {
             lock (_lock)
             {
-                File.AppendAllText(_logPath, $"{DateTime.UtcNow:yyyy-MM-dd HH:mm:ss} {message}{Environment.NewLine}");
+                _writer?.WriteLine($"{DateTime.UtcNow:yyyy-MM-dd HH:mm:ss} {message}");
+                _writer?.Flush();
             }
         }
         catch { /* logger itself must never throw */ }
@@ -40,5 +47,15 @@ public class SilentLogger
             }
         }
         catch { /* ignore */ }
+    }
+
+    public void Dispose()
+    {
+        lock (_lock)
+        {
+            _writer?.Flush();
+            _writer?.Dispose();
+            _writer = null;
+        }
     }
 }

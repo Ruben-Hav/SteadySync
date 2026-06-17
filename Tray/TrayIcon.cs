@@ -21,6 +21,7 @@ public class TrayIcon : IDisposable
     private readonly Action _onReloadConfig;
     
     public bool IsPaused { get; private set; }
+    private string _lastSyncedFileStr = string.Empty;
 
     public TrayIcon(string logPath, string configPath, Action onExit, Action onReloadConfig)
     {
@@ -72,18 +73,23 @@ public class TrayIcon : IDisposable
 
         _taskbarIcon.ContextMenu = contextMenu;
         
-        SetStartupRegistry();
+        SetStartupTask();
     }
 
-    public void UpdateStatus(string lastSyncedFile, int totalSynced)
+    public void UpdateStatus(string? lastSyncedFile, int totalSynced, int filesPerSecond = 0)
     {
         System.Windows.Application.Current.Dispatcher.InvokeAsync(() =>
         {
             if (_statusMenuItem != null)
             {
-                var fileName = Path.GetFileName(lastSyncedFile);
-                if (fileName.Length > 25) fileName = fileName.Substring(0, 22) + "...";
-                _statusMenuItem.Header = $"● Syncing ({totalSynced}) — {fileName}";
+                if (lastSyncedFile != null)
+                {
+                    _lastSyncedFileStr = Path.GetFileName(lastSyncedFile);
+                    if (string.IsNullOrEmpty(_lastSyncedFileStr)) _lastSyncedFileStr = lastSyncedFile;
+                    if (_lastSyncedFileStr.Length > 25) _lastSyncedFileStr = _lastSyncedFileStr.Substring(0, 22) + "...";
+                }
+                var speedStr = filesPerSecond > 0 ? $" | {filesPerSecond}/s" : "";
+                _statusMenuItem.Header = $"● Syncing ({totalSynced}{speedStr}) — {_lastSyncedFileStr}";
             }
         });
     }
@@ -124,18 +130,30 @@ public class TrayIcon : IDisposable
         }
     }
 
-    private void SetStartupRegistry()
+    private void SetStartupTask()
     {
         try
         {
-            using var key = Registry.CurrentUser.OpenSubKey(@"Software\Microsoft\Windows\CurrentVersion\Run", writable: true);
+            using (var key = Registry.CurrentUser.OpenSubKey(@"Software\Microsoft\Windows\CurrentVersion\Run", writable: true))
+            {
+                key?.DeleteValue("SteadySync", false);
+            }
+
             var exePath = Process.GetCurrentProcess().MainModule?.FileName;
             if (exePath != null)
             {
-                key?.SetValue("SteadySync", $"\"{exePath}\" --minimized");
+                var psi = new ProcessStartInfo
+                {
+                    FileName = "schtasks",
+                    Arguments = $"/create /tn \"SteadySync\" /tr \"\\\"{exePath}\\\" --minimized\" /sc onlogon /rl highest /f",
+                    UseShellExecute = true,
+                    CreateNoWindow = true,
+                    WindowStyle = ProcessWindowStyle.Hidden
+                };
+                Process.Start(psi);
             }
         }
-        catch { /* Ignore registry errors */ }
+        catch { }
     }
 
     public void Dispose()

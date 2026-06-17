@@ -23,6 +23,11 @@ namespace SteadySync;
 public class Program
 {
     private static int _totalSynced = 0;
+    private static int _lastSecondSynced = 0;
+    private static int _filesPerSecond = 0;
+    private static System.Threading.Timer? _speedTimer;
+    private static AppConfig _config = null!;
+    private static readonly object _configLock = new();
 
     [DllImport("kernel32.dll")]
     [return: MarshalAs(UnmanagedType.Bool)]
@@ -39,18 +44,35 @@ public class Program
         catch { }
     }
 
+    private static AppConfig GetConfig()
+    {
+        lock (_configLock) { return _config; }
+    }
+
+    private static void SetConfig(AppConfig config)
+    {
+        lock (_configLock) { _config = config; }
+    }
+
     [STAThread]
     public static void Main(string[] args)
     {
+        // Single-instance check
+        using var mutex = new Mutex(true, "Global\\SteadySync_SingleInstance", out bool createdNew);
+        if (!createdNew)
+        {
+            System.Windows.MessageBox.Show("SteadySync is already running.", "SteadySync", MessageBoxButton.OK, MessageBoxImage.Information);
+            return;
+        }
+
         Process.GetCurrentProcess().PriorityClass = ProcessPriorityClass.BelowNormal;
 
         var appData = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "SteadySync");
+        SteadySync.Security.IgnoreHelper.AppDataFolder = appData;
         Directory.CreateDirectory(appData);
 
         var configPath = Path.Combine(appData, "config.toml");
-        var statePath = Path.Combine(appData, "state.json");
 
-        AppConfig config;
         try
         {
             if (!File.Exists(configPath))
@@ -72,7 +94,7 @@ public class Program
                 """;
                 File.WriteAllText(configPath, defaultConfig);
             }
-            config = ConfigLoader.Load(configPath);
+            _config = ConfigLoader.Load(configPath);
         }
         catch (Exception ex)
         {
@@ -80,15 +102,14 @@ public class Program
             return;
         }
 
-        var logger = new SilentLogger(config.Settings.LogFile);
-        var stateManager = new StateManager(statePath);
-        var state = stateManager.Load();
+        var logger = new SilentLogger(_config.Settings.LogFile);
+        var stateManager = new StateManager(appData);
         
         var uploader = new SmbUploader(logger.Log);
-        var bandwidthThrottle = new TokenBucket(config.Settings.MaxMegabytesPerSecond * 1024 * 1024);
-        var crawlerThrottle = new TokenBucket(config.Settings.MaxFilesPerSecond);
+        var bandwidthThrottle = new TokenBucket(_config.Settings.MaxMegabytesPerSecond * 1024 * 1024);
+        var crawlerThrottle = new TokenBucket(_config.Settings.MaxFilesPerSecond);
         var queue = new UploadQueue();
-        var crawler = new UnifiedCrawler(config.Ignore);
+        var crawler = new UnifiedCrawler(_config.Ignore);
 
         var wpfApp = new System.Windows.Application { ShutdownMode = ShutdownMode.OnExplicitShutdown };
         TrayIcon trayIcon = null!;
@@ -118,27 +139,38 @@ public class Program
                                 trayIcon.UpdateScanningStatus("LOCKED: Mismatched Drive");
                                 continue;
                             }
-                            var watcher = new FileChangeWatcher(mapping.Local, queue, logger.Log);
+                            var watcher = new FileChangeWatcher(mapping.Local, queue, newConfig.Ignore, logger.Log);
                             watcher.Start();
                             watchers.Add(watcher);
                         }
                     }
 
-                    config.Mappings = newConfig.Mappings;
-                    config.Ignore = newConfig.Ignore;
-                    config.Settings = newConfig.Settings;
+                    SetConfig(newConfig);
                 }
                 catch { }
             };
 
-            trayIcon = new TrayIcon(config.Settings.LogFile, configPath, () => 
+            trayIcon = new TrayIcon(_config.Settings.LogFile, configPath, () => 
             {
                 cts.Cancel();
+                _speedTimer?.Dispose();
+                logger.Dispose();
                 wpfApp.Shutdown();
             }, reloadConfig);
             trayIcon.Initialize();
 
-            foreach (var mapping in config.Mappings)
+            _speedTimer = new System.Threading.Timer(_ =>
+            {
+                int current = _totalSynced;
+                _filesPerSecond = current - _lastSecondSynced;
+                _lastSecondSynced = current;
+                if (trayIcon != null)
+                {
+                    trayIcon.UpdateStatus(null, current, _filesPerSecond);
+                }
+            }, null, 1000, 1000);
+
+            foreach (var mapping in _config.Mappings)
             {
                 if (Directory.Exists(mapping.Local))
                 {
@@ -147,14 +179,14 @@ public class Program
                         trayIcon.UpdateScanningStatus("LOCKED: Mismatched Drive");
                         continue;
                     }
-                    var watcher = new FileChangeWatcher(mapping.Local, queue, logger.Log);
+                    var watcher = new FileChangeWatcher(mapping.Local, queue, _config.Ignore, logger.Log);
                     watcher.Start();
                     watchers.Add(watcher);
                 }
             }
 
-            _ = Task.Run(() => UploadWorkerAsync(queue, bandwidthThrottle, uploader, stateManager, config, trayIcon, cts.Token));
-            _ = Task.Run(() => CrawlerLoopAsync(crawler, queue, crawlerThrottle, config, trayIcon, cts.Token));
+            _ = Task.Run(() => UploadWorkerAsync(queue, bandwidthThrottle, uploader, trayIcon, cts.Token));
+            _ = Task.Run(() => CrawlerLoopAsync(crawler, queue, crawlerThrottle, stateManager, trayIcon, cts.Token));
         };
 
         wpfApp.Run();
@@ -164,8 +196,6 @@ public class Program
         UploadQueue queue, 
         TokenBucket throttle, 
         SmbUploader uploader, 
-        StateManager stateManager, 
-        AppConfig config,
         TrayIcon trayIcon,
         CancellationToken cancellationToken)
     {
@@ -219,6 +249,7 @@ public class Program
                 if (readFromFast) fastConsecutive++;
                 else fastConsecutive = 0;
 
+                var config = GetConfig();
                 var mapping = config.Mappings.FirstOrDefault(m => task.LocalPath.StartsWith(m.Local, StringComparison.OrdinalIgnoreCase));
                 if (mapping != null)
                 {
@@ -230,7 +261,6 @@ public class Program
                         if (File.Exists(task.LocalPath))
                         {
                             await uploader.UploadAsync(task.LocalPath, remotePath, throttle);
-                            stateManager.Save(task.LocalPath);
                             Interlocked.Increment(ref _totalSynced);
                             trayIcon.UpdateStatus(task.LocalPath, _totalSynced);
                         }
@@ -238,12 +268,15 @@ public class Program
                         {
                             Directory.CreateDirectory(remotePath);
                             
-                            var dirInfo = new DirectoryInfo(task.LocalPath);
-                            Directory.SetCreationTimeUtc(remotePath, dirInfo.CreationTimeUtc);
-                            Directory.SetLastWriteTimeUtc(remotePath, dirInfo.LastWriteTimeUtc);
-                            Directory.SetLastAccessTimeUtc(remotePath, dirInfo.LastAccessTimeUtc);
+                            try
+                            {
+                                var dirInfo = new DirectoryInfo(task.LocalPath);
+                                Directory.SetCreationTimeUtc(remotePath, dirInfo.CreationTimeUtc);
+                                Directory.SetLastWriteTimeUtc(remotePath, dirInfo.LastWriteTimeUtc);
+                                Directory.SetLastAccessTimeUtc(remotePath, dirInfo.LastAccessTimeUtc);
+                            }
+                            catch { }
 
-                            stateManager.Save(task.LocalPath);
                             Interlocked.Increment(ref _totalSynced);
                             trayIcon.UpdateStatus(task.LocalPath, _totalSynced);
                         }
@@ -262,12 +295,17 @@ public class Program
         UnifiedCrawler crawler, 
         UploadQueue queue, 
         TokenBucket crawlerThrottle,
-        AppConfig config, 
+        StateManager stateManager,
         TrayIcon trayIcon,
         CancellationToken cancellationToken)
     {
         while (!cancellationToken.IsCancellationRequested)
         {
+            // Load checkpoint from previous run (if any)
+            var processedDirs = stateManager.LoadCheckpoint();
+
+            var config = GetConfig();
+
             foreach (var mapping in config.Mappings)
             {
                 if (!Directory.Exists(mapping.Local)) continue;
@@ -281,7 +319,12 @@ public class Program
 
                 Directory.CreateDirectory(mapping.Remote);
 
-                await foreach (var task in crawler.CrawlAsync(mapping.Local, mapping.Remote, trayIcon.UpdateScanningStatus, cancellationToken))
+                await foreach (var task in crawler.CrawlAsync(
+                    mapping.Local, mapping.Remote, 
+                    trayIcon.UpdateScanningStatus, 
+                    processedDirs,
+                    dirs => stateManager.SaveCheckpoint(dirs),
+                    cancellationToken))
                 {
                     while (trayIcon.IsPaused && !cancellationToken.IsCancellationRequested)
                     {
@@ -295,6 +338,9 @@ public class Program
                 }
             }
             
+            // Full sweep completed — clear checkpoint so next sweep starts fresh
+            stateManager.ClearCheckpoint();
+
             trayIcon.UpdateScanningStatus("Restarting Sweep...");
             FlushMemory();
             await Task.Delay(1000, cancellationToken); 

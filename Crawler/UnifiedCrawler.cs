@@ -43,43 +43,55 @@ public class UnifiedCrawler
 
             onFolderScan(currentLocal);
 
-            string[] localFiles = Array.Empty<string>();
-            string[] localDirs = Array.Empty<string>();
+            // Bulk metadata fetch: a single DirectoryInfo enumeration pulls every
+            // child's name, size, and timestamps in ONE directory query. Over SMB
+            // this collapses what used to be an N+1 storm of per-file FileInfo
+            // roundtrips (the cause of the ~5k-file stall) into one roundtrip per
+            // folder. The FileInfo objects below are read straight from this cached
+            // enumeration, so .Length / .LastWriteTimeUtc never touch the network.
+            FileInfo[] localFiles = Array.Empty<FileInfo>();
+            DirectoryInfo[] localDirs = Array.Empty<DirectoryInfo>();
             try
             {
-                if (Directory.Exists(currentLocal))
+                var di = new DirectoryInfo(currentLocal);
+                if (di.Exists)
                 {
-                    localFiles = Directory.GetFiles(currentLocal);
-                    localDirs = Directory.GetDirectories(currentLocal);
+                    localFiles = di.GetFiles();
+                    localDirs = di.GetDirectories();
                 }
             }
             catch (UnauthorizedAccessException) { }
+            catch (DirectoryNotFoundException) { }
 
-            string[] remoteFiles = Array.Empty<string>();
-            string[] remoteDirs = Array.Empty<string>();
+            FileInfo[] remoteFiles = Array.Empty<FileInfo>();
+            DirectoryInfo[] remoteDirs = Array.Empty<DirectoryInfo>();
             try
             {
-                if (Directory.Exists(currentRemote))
+                var di = new DirectoryInfo(currentRemote);
+                if (di.Exists)
                 {
-                    remoteFiles = Directory.GetFiles(currentRemote);
-                    remoteDirs = Directory.GetDirectories(currentRemote);
+                    remoteFiles = di.GetFiles();
+                    remoteDirs = di.GetDirectories();
                 }
             }
             catch { }
 
-            var localFilesMap = localFiles.Where(f => !ShouldIgnore(f)).ToDictionary(Path.GetFileName, StringComparer.OrdinalIgnoreCase);
-            var remoteFilesMap = remoteFiles.Where(f => !ShouldIgnore(f)).ToDictionary(Path.GetFileName, StringComparer.OrdinalIgnoreCase);
+            var localFilesMap = localFiles.Where(f => !ShouldIgnore(f.FullName))
+                .ToDictionary(f => f.Name, StringComparer.OrdinalIgnoreCase);
+            var remoteFilesMap = remoteFiles.Where(f => !ShouldIgnore(f.FullName))
+                .ToDictionary(f => f.Name, StringComparer.OrdinalIgnoreCase);
 
-            // Only yield files that actually need syncing (identity check inline)
+            // Only yield files that actually need syncing. The identity check is now
+            // a pure in-memory comparison of already-fetched metadata — zero I/O.
             foreach (var kvp in localFilesMap)
             {
                 var fileName = kvp.Key;
-                var lPath = kvp.Value;
-                var rPath = Path.Combine(currentRemote, fileName!);
+                var local = kvp.Value;
 
-                if (!IsIdentical(lPath, rPath))
+                if (!remoteFilesMap.TryGetValue(fileName, out var remote) || !IsIdentical(local, remote))
                 {
-                    yield return new SyncTask(lPath, rPath, SyncAction.Upload);
+                    var rPath = remote?.FullName ?? Path.Combine(currentRemote, fileName);
+                    yield return new SyncTask(local.FullName, rPath, SyncAction.Upload);
                     filesSinceCheckpoint++;
                 }
             }
@@ -88,25 +100,29 @@ public class UnifiedCrawler
             foreach (var kvp in remoteFilesMap)
             {
                 var fileName = kvp.Key;
-                var rPath = kvp.Value;
-                
-                if (!localFilesMap.ContainsKey(fileName!))
+                var remote = kvp.Value;
+
+                if (!localFilesMap.ContainsKey(fileName))
                 {
-                    yield return new SyncTask(Path.Combine(currentLocal, fileName!), rPath, SyncAction.Delete);
+                    yield return new SyncTask(Path.Combine(currentLocal, fileName), remote.FullName, SyncAction.Delete);
                     filesSinceCheckpoint++;
                 }
             }
 
-            var localDirsMap = localDirs.Where(d => !ShouldIgnore(d)).ToDictionary(Path.GetFileName, StringComparer.OrdinalIgnoreCase);
-            var remoteDirsMap = remoteDirs.Where(d => !ShouldIgnore(d)).ToDictionary(Path.GetFileName, StringComparer.OrdinalIgnoreCase);
+            var localDirsMap = localDirs.Where(d => !ShouldIgnore(d.FullName))
+                .ToDictionary(d => d.Name, StringComparer.OrdinalIgnoreCase);
+            var remoteDirsMap = remoteDirs.Where(d => !ShouldIgnore(d.FullName))
+                .ToDictionary(d => d.Name, StringComparer.OrdinalIgnoreCase);
 
             foreach (var kvp in localDirsMap)
             {
                 var dirName = kvp.Key;
-                var lDir = kvp.Value;
-                var rDir = Path.Combine(currentRemote, dirName!);
+                var lDir = kvp.Value.FullName;
+                var rDir = remoteDirsMap.TryGetValue(dirName, out var rInfo)
+                    ? rInfo.FullName
+                    : Path.Combine(currentRemote, dirName);
 
-                if (!remoteDirsMap.ContainsKey(dirName!))
+                if (!remoteDirsMap.ContainsKey(dirName))
                 {
                     yield return new SyncTask(lDir, rDir, SyncAction.Upload);
                 }
@@ -117,10 +133,10 @@ public class UnifiedCrawler
             foreach (var kvp in remoteDirsMap)
             {
                 var dirName = kvp.Key;
-                var rDir = kvp.Value;
-                if (!localDirsMap.ContainsKey(dirName!))
+                var rDir = kvp.Value.FullName;
+                if (!localDirsMap.ContainsKey(dirName))
                 {
-                    yield return new SyncTask(Path.Combine(currentLocal, dirName!), rDir, SyncAction.Delete);
+                    yield return new SyncTask(Path.Combine(currentLocal, dirName), rDir, SyncAction.Delete);
                 }
             }
 
@@ -136,20 +152,17 @@ public class UnifiedCrawler
         }
     }
 
-    private bool IsIdentical(string localPath, string remotePath)
+    // Pure in-memory comparison of metadata that was already fetched by the bulk
+    // DirectoryInfo enumeration — no filesystem or network access happens here.
+    private static bool IsIdentical(FileInfo local, FileInfo remote)
     {
         try
         {
-            if (!File.Exists(remotePath)) return false;
-
-            var li = new FileInfo(localPath);
-            var ri = new FileInfo(remotePath);
-
-            return li.Length == ri.Length && li.LastWriteTimeUtc == ri.LastWriteTimeUtc;
+            return local.Length == remote.Length && local.LastWriteTimeUtc == remote.LastWriteTimeUtc;
         }
         catch
         {
-            return false; // if we can't check, assume not identical and re-sync
+            return false; // if we can't compare, assume not identical and re-sync
         }
     }
 

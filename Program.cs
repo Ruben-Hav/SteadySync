@@ -83,6 +83,11 @@ public class Program
                 max_megabytes_per_second = 0.0
                 max_files_per_second = 100.0
                 log_file = "{defaultLogPath}"
+                # Number of concurrent upload workers draining the queue.
+                max_parallel_uploads = 4
+                # A changed file is only uploaded once it has been quiet for this
+                # many seconds. Prevents thrashing on active log/cache files.
+                watch_debounce_seconds = 300.0
 
                 [[mappings]]
                 local = "C:\\Users\\YourName\\Documents"
@@ -139,7 +144,8 @@ public class Program
                                 trayIcon.UpdateScanningStatus("LOCKED: Mismatched Drive");
                                 continue;
                             }
-                            var watcher = new FileChangeWatcher(mapping.Local, queue, newConfig.Ignore, logger.Log);
+                            var watcher = new FileChangeWatcher(mapping.Local, queue, newConfig.Ignore, logger.Log,
+                                TimeSpan.FromSeconds(newConfig.Settings.WatchDebounceSeconds));
                             watcher.Start();
                             watchers.Add(watcher);
                         }
@@ -179,13 +185,21 @@ public class Program
                         trayIcon.UpdateScanningStatus("LOCKED: Mismatched Drive");
                         continue;
                     }
-                    var watcher = new FileChangeWatcher(mapping.Local, queue, _config.Ignore, logger.Log);
+                    var watcher = new FileChangeWatcher(mapping.Local, queue, _config.Ignore, logger.Log,
+                        TimeSpan.FromSeconds(_config.Settings.WatchDebounceSeconds));
                     watcher.Start();
                     watchers.Add(watcher);
                 }
             }
 
-            _ = Task.Run(() => UploadWorkerAsync(queue, bandwidthThrottle, uploader, trayIcon, cts.Token));
+            // Spin up a pool of upload workers so one large file (or a flood of tiny
+            // ones) can't block the whole queue. They share the bandwidth throttle, so
+            // the total network cap is still respected across all workers.
+            int workerCount = Math.Max(1, _config.Settings.MaxParallelUploads);
+            for (int i = 0; i < workerCount; i++)
+            {
+                _ = Task.Run(() => UploadWorkerAsync(queue, bandwidthThrottle, uploader, trayIcon, cts.Token));
+            }
             _ = Task.Run(() => CrawlerLoopAsync(crawler, queue, crawlerThrottle, stateManager, trayIcon, cts.Token));
         };
 

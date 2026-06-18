@@ -4,9 +4,8 @@ using System.Diagnostics;
 using System.IO;
 using System.Linq;
 using System.Threading;
-using System.Runtime.InteropServices;
 using System.Threading.Tasks;
-using System.Windows;
+using System.Windows.Forms;
 using SteadySync.Config;
 using SteadySync.Crawler;
 using SteadySync.Logging;
@@ -23,26 +22,8 @@ namespace SteadySync;
 public class Program
 {
     private static int _totalSynced = 0;
-    private static int _lastSecondSynced = 0;
-    private static int _filesPerSecond = 0;
-    private static System.Threading.Timer? _speedTimer;
     private static AppConfig _config = null!;
     private static readonly object _configLock = new();
-
-    [DllImport("kernel32.dll")]
-    [return: MarshalAs(UnmanagedType.Bool)]
-    private static extern bool SetProcessWorkingSetSize(IntPtr process, UIntPtr minimumWorkingSetSize, UIntPtr maximumWorkingSetSize);
-
-    private static void FlushMemory()
-    {
-        GC.Collect();
-        GC.WaitForPendingFinalizers();
-        try
-        {
-            SetProcessWorkingSetSize(Process.GetCurrentProcess().Handle, unchecked((UIntPtr)(long)-1), unchecked((UIntPtr)(long)-1));
-        }
-        catch { }
-    }
 
     private static AppConfig GetConfig()
     {
@@ -54,14 +35,46 @@ public class Program
         lock (_configLock) { _config = config; }
     }
 
+    // Resolve which mapping a local path belongs to. Matching is done on directory
+    // boundaries (not a raw StartsWith, which would let "C:\Data" capture
+    // "C:\DataBackup\..."), and the most specific (longest) root wins so that nested
+    // mappings like C:\Users and C:\Users\Name route to the right remote.
+    private static MappingConfig? ResolveMapping(AppConfig config, string localPath)
+    {
+        MappingConfig? best = null;
+        int bestLen = -1;
+        foreach (var m in config.Mappings)
+        {
+            if (IsUnderRoot(localPath, m.Local) && m.Local.Length > bestLen)
+            {
+                best = m;
+                bestLen = m.Local.Length;
+            }
+        }
+        return best;
+    }
+
+    private static bool IsUnderRoot(string path, string root)
+    {
+        if (string.IsNullOrEmpty(root)) return false;
+        var normRoot = root.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+        if (path.Equals(normRoot, StringComparison.OrdinalIgnoreCase)) return true;
+        return path.StartsWith(normRoot + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase)
+            || path.StartsWith(normRoot + Path.AltDirectorySeparatorChar, StringComparison.OrdinalIgnoreCase);
+    }
+
     [STAThread]
     public static void Main(string[] args)
     {
+        // Must run before any control is created.
+        Application.EnableVisualStyles();
+        Application.SetCompatibleTextRenderingDefault(false);
+
         // Single-instance check
         using var mutex = new Mutex(true, "Global\\SteadySync_SingleInstance", out bool createdNew);
         if (!createdNew)
         {
-            System.Windows.MessageBox.Show("SteadySync is already running.", "SteadySync", MessageBoxButton.OK, MessageBoxImage.Information);
+            MessageBox.Show("SteadySync is already running.", "SteadySync", MessageBoxButtons.OK, MessageBoxIcon.Information);
             return;
         }
 
@@ -103,7 +116,7 @@ public class Program
         }
         catch (Exception ex)
         {
-            System.Windows.MessageBox.Show($"Failed to load config: {ex.Message}", "SteadySync Error", MessageBoxButton.OK, MessageBoxImage.Error);
+            MessageBox.Show($"Failed to load config: {ex.Message}", "SteadySync Error", MessageBoxButtons.OK, MessageBoxIcon.Error);
             return;
         }
 
@@ -116,14 +129,16 @@ public class Program
         var queue = new UploadQueue();
         var crawler = new UnifiedCrawler(_config.Ignore);
 
-        var wpfApp = new System.Windows.Application { ShutdownMode = ShutdownMode.OnExplicitShutdown };
         TrayIcon trayIcon = null!;
         var cts = new CancellationTokenSource();
 
-        wpfApp.Startup += (s, e) =>
+        // Wire up the tray, watchers, and background workers, then hand control to the
+        // WinForms message loop below. Scoped in a block to keep setup-only locals
+        // (watchers/workerTasks) out of the surrounding method body.
         {
             var watchers = new List<FileChangeWatcher>();
-            
+            var workerTasks = new List<Task>();
+
             Action reloadConfig = () => 
             {
                 try
@@ -156,25 +171,18 @@ public class Program
                 catch { }
             };
 
-            trayIcon = new TrayIcon(_config.Settings.LogFile, configPath, () => 
+            trayIcon = new TrayIcon(_config.Settings.LogFile, configPath, () =>
             {
                 cts.Cancel();
-                _speedTimer?.Dispose();
+                // Let in-flight uploads finish (cancellation only stops the queue
+                // loops, not a copy already underway) so we don't abandon a transfer
+                // mid-write. Capped so a huge file can't hang shutdown forever.
+                try { Task.WhenAll(workerTasks).Wait(TimeSpan.FromSeconds(10)); } catch { }
                 logger.Dispose();
-                wpfApp.Shutdown();
+                trayIcon.Dispose();
+                Application.ExitThread();
             }, reloadConfig);
             trayIcon.Initialize();
-
-            _speedTimer = new System.Threading.Timer(_ =>
-            {
-                int current = _totalSynced;
-                _filesPerSecond = current - _lastSecondSynced;
-                _lastSecondSynced = current;
-                if (trayIcon != null)
-                {
-                    trayIcon.UpdateStatus(null, current, _filesPerSecond);
-                }
-            }, null, 1000, 1000);
 
             foreach (var mapping in _config.Mappings)
             {
@@ -198,12 +206,12 @@ public class Program
             int workerCount = Math.Max(1, _config.Settings.MaxParallelUploads);
             for (int i = 0; i < workerCount; i++)
             {
-                _ = Task.Run(() => UploadWorkerAsync(queue, bandwidthThrottle, uploader, trayIcon, cts.Token));
+                workerTasks.Add(Task.Run(() => UploadWorkerAsync(queue, bandwidthThrottle, uploader, trayIcon, cts.Token)));
             }
             _ = Task.Run(() => CrawlerLoopAsync(crawler, queue, crawlerThrottle, stateManager, trayIcon, cts.Token));
-        };
+        }
 
-        wpfApp.Run();
+        Application.Run();
     }
 
     private static async Task UploadWorkerAsync(
@@ -264,7 +272,7 @@ public class Program
                 else fastConsecutive = 0;
 
                 var config = GetConfig();
-                var mapping = config.Mappings.FirstOrDefault(m => task.LocalPath.StartsWith(m.Local, StringComparison.OrdinalIgnoreCase));
+                var mapping = ResolveMapping(config, task.LocalPath);
                 if (mapping != null)
                 {
                     var relative = Path.GetRelativePath(mapping.Local, task.LocalPath);
@@ -274,7 +282,7 @@ public class Program
                     {
                         if (File.Exists(task.LocalPath))
                         {
-                            await uploader.UploadAsync(task.LocalPath, remotePath, throttle);
+                            await uploader.UploadAsync(task.LocalPath, remotePath, throttle, task.SkipRemoteCheck);
                             Interlocked.Increment(ref _totalSynced);
                             trayIcon.UpdateStatus(task.LocalPath, _totalSynced);
                         }
@@ -315,10 +323,12 @@ public class Program
     {
         while (!cancellationToken.IsCancellationRequested)
         {
-            // Load checkpoint from previous run (if any)
-            var processedDirs = stateManager.LoadCheckpoint();
+            // Directories finished by a previous, interrupted run — used to skip
+            // re-scanning on resume. Empty after a normally-completed sweep.
+            var resumeSet = stateManager.LoadCheckpoint();
 
             var config = GetConfig();
+            bool didWork = false;
 
             foreach (var mapping in config.Mappings)
             {
@@ -332,12 +342,13 @@ public class Program
                 }
 
                 Directory.CreateDirectory(mapping.Remote);
+                didWork = true;
 
                 await foreach (var task in crawler.CrawlAsync(
-                    mapping.Local, mapping.Remote, 
-                    trayIcon.UpdateScanningStatus, 
-                    processedDirs,
-                    dirs => stateManager.SaveCheckpoint(dirs),
+                    mapping.Local, mapping.Remote,
+                    trayIcon.UpdateScanningStatus,
+                    resumeSet,
+                    dirs => stateManager.AppendCheckpoint(dirs),
                     cancellationToken))
                 {
                     while (trayIcon.IsPaused && !cancellationToken.IsCancellationRequested)
@@ -351,13 +362,17 @@ public class Program
                     await queue.SlowCrawl.Writer.WriteAsync(task, cancellationToken);
                 }
             }
-            
-            // Full sweep completed — clear checkpoint so next sweep starts fresh
+
+            // Full sweep completed — clear checkpoint so next sweep starts fresh.
             stateManager.ClearCheckpoint();
 
-            trayIcon.UpdateScanningStatus("Restarting Sweep...");
-            FlushMemory();
-            await Task.Delay(1000, cancellationToken); 
+            // Back off between sweeps. A real sweep of a large drive already takes a
+            // while, so a short pause is fine; but when nothing is syncable (drive
+            // unplugged / all mappings locked) the sweep returns instantly, so we wait
+            // much longer instead of busy-spinning and burning CPU every second.
+            trayIcon.UpdateScanningStatus(didWork ? "Idle — sweep complete" : "Idle — nothing to sync");
+            var backoff = didWork ? TimeSpan.FromSeconds(15) : TimeSpan.FromSeconds(60);
+            await Task.Delay(backoff, cancellationToken);
         }
     }
 }

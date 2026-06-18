@@ -32,15 +32,20 @@ public class StateManager
         return set;
     }
 
-    public void SaveCheckpoint(HashSet<string> processedDirs)
+    // Append-only checkpointing. The previous implementation rewrote the ENTIRE set
+    // of completed directories on every flush, so on a large drive each flush grew
+    // more expensive — O(n²) total write amplification over a sweep. Appending only
+    // the newly-completed directories makes each flush O(delta). A torn final line
+    // from a crash mid-append is harmless: LoadCheckpoint skips blank/partial lines,
+    // so at worst one directory gets re-scanned on resume.
+    public void AppendCheckpoint(IReadOnlyList<string> completedDirs)
     {
+        if (completedDirs == null || completedDirs.Count == 0) return;
         lock (_lock)
         {
             try
             {
-                var tmp = _checkpointPath + ".tmp";
-                File.WriteAllLines(tmp, processedDirs);
-                File.Move(tmp, _checkpointPath, overwrite: true);
+                File.AppendAllLines(_checkpointPath, completedDirs);
             }
             catch { }
         }

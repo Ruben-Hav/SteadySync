@@ -15,6 +15,9 @@ public static class IgnoreHelper
 
         var name = Path.GetFileName(path);
         if (name.Equals(".steadysync_id", StringComparison.OrdinalIgnoreCase)) return true;
+        // In-progress upload temp files. Never mirror or delete them by name — the
+        // crawler cleans up genuinely orphaned ones via a separate liveness check.
+        if (name.EndsWith(".syncing", StringComparison.OrdinalIgnoreCase)) return true;
         
         foreach (var dir in ignore.Directories)
         {

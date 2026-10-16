@@ -1,0 +1,10 @@
+# Copy to config.toml and replace the destination with your own SMB share.
+[settings]
+max_megabytes_per_second = 10.0
+max_files_per_second = 250
+state_file = "C:\\ProgramData\\SteadySync\\state.db"
+log_file = "C:\\ProgramData\\SteadySync\\sync.log"
+
+[[mappings]]
+local = "C:\\"
+remote = "\\\\nas\\Backups\\MyPC\\C"

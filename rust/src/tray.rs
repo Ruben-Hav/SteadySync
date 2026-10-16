@@ -1,5 +1,10 @@
 //! Native Win32 tray and read-only status panel; no webview or GUI framework.
-use crate::{model::Status, native::wide, rate::RateAverage};
+use crate::{
+    bandwidth::{Budget, MIB},
+    model::Status,
+    native::wide,
+    rate::{RateHistory, Rates, Traffic},
+};
 use anyhow::{Result, anyhow, ensure};
 use std::{
     cell::{Cell, RefCell},
@@ -30,17 +35,23 @@ struct Context {
     body: Cell<HFONT>,
     header: Cell<HFONT>,
     dpi: Cell<u32>,
-    speed: RefCell<RateAverage>,
-    rate: Cell<f64>,
+    history: RefCell<RateHistory>,
+    rates: Cell<Rates>,
+    traffic: Arc<Traffic>,
+    budget: Arc<Budget>,
 }
 impl Tray {
-    pub fn start(snapshot: Arc<Mutex<Vec<Status>>>) -> Result<Self> {
+    pub fn start(
+        snapshot: Arc<Mutex<Vec<Status>>>,
+        traffic: Arc<Traffic>,
+        budget: Arc<Budget>,
+    ) -> Result<Self> {
         let (sender, receiver) = mpsc::sync_channel(1);
         let thread = thread::Builder::new()
             .name("steadysync-tray".into())
             .stack_size(512 * 1024)
             .spawn(move || {
-                let result = unsafe { create(snapshot) };
+                let result = unsafe { create(snapshot, traffic, budget) };
                 match result {
                     Ok((window, context)) => {
                         let _ = sender.send(Ok(window as usize));
@@ -82,7 +93,11 @@ impl Drop for Tray {
         }
     }
 }
-unsafe fn create(snapshot: Arc<Mutex<Vec<Status>>>) -> Result<(HWND, Box<Context>)> {
+unsafe fn create(
+    snapshot: Arc<Mutex<Vec<Status>>>,
+    traffic: Arc<Traffic>,
+    budget: Arc<Budget>,
+) -> Result<(HWND, Box<Context>)> {
     // DPI state and window classes are process-local; existing manifest settings take precedence.
     unsafe { SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
     let instance = unsafe { GetModuleHandleW(null()) };
@@ -108,8 +123,10 @@ unsafe fn create(snapshot: Arc<Mutex<Vec<Status>>>) -> Result<(HWND, Box<Context
         body: Cell::new(null_mut()),
         header: Cell::new(null_mut()),
         dpi: Cell::new(0),
-        speed: RefCell::new(RateAverage::new(Instant::now())),
-        rate: Cell::new(0.0),
+        history: RefCell::new(RateHistory::new(Instant::now(), traffic.totals())),
+        rates: Cell::new(Rates::default()),
+        traffic,
+        budget,
     });
     let window = unsafe {
         CreateWindowExW(
@@ -245,17 +262,18 @@ unsafe extern "system" fn procedure(
 unsafe fn refresh(context: &Context, window: HWND) {
     let statuses = context.snapshot.lock().unwrap().clone();
     let bytes = statuses.iter().map(|s| s.copied_bytes).sum::<i64>();
-    let durable = bytes + statuses.iter().map(|s| s.partial_bytes).sum::<i64>();
-    if !statuses.is_empty() {
-        context
-            .rate
-            .set(context.speed.borrow_mut().sample(Instant::now(), durable));
-    }
+    let rates = context
+        .history
+        .borrow_mut()
+        .sample(Instant::now(), context.traffic.totals());
+    context.rates.set(rates);
     let pending = statuses.iter().map(|s| s.pending + s.retrying).sum::<i64>();
     let tip = format!(
-        "SteadySync · {} queued · {:.1} MiB/s (1m avg) · {} copied",
+        "SteadySync · {} queued · {:.1} MiB/s now · {:.1} (1m) · {:.1} (1h) · {} copied",
         pending,
-        context.rate.get() / 1048576.0,
+        rates.current.bytes / MIB,
+        rates.minute.bytes / MIB,
+        rates.hour.bytes / MIB,
         bytes_text(bytes)
     );
     let mut data = context.data.get();
@@ -348,7 +366,7 @@ unsafe fn show_panel(context: &Context, window: HWND) {
     let dpi = unsafe { GetDpiForWindow(window) }.max(96);
     let count = context.snapshot.lock().unwrap().len().min(12);
     let width = (560 * dpi / 96) as i32;
-    let height = ((104 + count as u32 * 76) * dpi / 96) as i32;
+    let height = ((244 + count as u32 * 76) * dpi / 96) as i32;
     let x = (anchor.right - width)
         .max(info.rcWork.left)
         .min((info.rcWork.right - width).max(info.rcWork.left));
@@ -445,11 +463,114 @@ unsafe fn draw_panel(context: &Context, dc: HDC, rect: RECT, dpi: u32) {
     };
     let statuses = context.snapshot.lock().unwrap().clone();
     let copied = statuses.iter().map(|s| s.copied_bytes).sum::<i64>();
-    let mut lines = vec![format!(
-        "Running · {:.1} MiB/s (1m avg) · {} copied",
-        context.rate.get() / 1048576.0,
-        bytes_text(copied)
-    )];
+    let rates = context.rates.get();
+    unsafe {
+        text(
+            dc,
+            &format!("Running · {} copied", bytes_text(copied)),
+            RECT {
+                left: scale(18),
+                top: scale(50),
+                right: rect.right - scale(14),
+                bottom: scale(77),
+            },
+            context.body.get(),
+            0x00cecece,
+        )
+    };
+    for (column, (label, rate, files, unit)) in [
+        (
+            "Current (~2s)",
+            rates.current,
+            rates.current.files,
+            "files/s",
+        ),
+        (
+            "1 minute",
+            rates.minute,
+            rates.minute.files * 60.0,
+            "files/min",
+        ),
+        (
+            "1 hour",
+            rates.hour,
+            rates.hour.files * 3600.0,
+            "files/hour",
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let left = scale(18 + column as i32 * 176);
+        let right = left + scale(170);
+        for (row, value) in [
+            label.to_string(),
+            format!("{:.2} MiB/s", rate.bytes / MIB),
+            format!("{files:.1} {unit}"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            unsafe {
+                text(
+                    dc,
+                    &value,
+                    RECT {
+                        left,
+                        top: scale(85 + row as i32 * 25),
+                        right,
+                        bottom: scale(110 + row as i32 * 25),
+                    },
+                    if row == 0 {
+                        context.header.get()
+                    } else {
+                        context.body.get()
+                    },
+                    if row == 0 { 0x00f3f3f3 } else { 0x00cecece },
+                )
+            };
+        }
+    }
+    let history = if rates.history_seconds < 3600.0 {
+        format!(
+            "History: {:.0}m {:.0}s · averages use available history",
+            (rates.history_seconds / 60.0).floor(),
+            rates.history_seconds % 60.0
+        )
+    } else {
+        "Rolling averages · idle time included".into()
+    };
+    unsafe {
+        text(
+            dc,
+            &history,
+            RECT {
+                left: scale(18),
+                top: scale(170),
+                right: rect.right - scale(14),
+                bottom: scale(195),
+            },
+            context.body.get(),
+            0x009c9c9c,
+        );
+        text(
+            dc,
+            &format!(
+                "Network: {} · limit {:.2} MiB/s",
+                context.budget.state().text(),
+                context.budget.rate() as f64 / MIB
+            ),
+            RECT {
+                left: scale(18),
+                top: scale(195),
+                right: rect.right - scale(14),
+                bottom: scale(220),
+            },
+            context.body.get(),
+            0x00dfb477,
+        );
+    }
+    let mut lines = Vec::new();
     for s in statuses.iter().take(12) {
         lines.push(format!("{}  →  {}", s.local_root, s.remote_root));
         lines.push(format!(
@@ -469,7 +590,7 @@ unsafe fn draw_panel(context: &Context, dc: HDC, rect: RECT, dpi: u32) {
         ));
     }
     for (i, line) in lines.iter().enumerate() {
-        let top = scale(52 + i as i32 * 25);
+        let top = scale(230 + i as i32 * 25);
         unsafe {
             text(
                 dc,
@@ -487,10 +608,15 @@ unsafe fn draw_panel(context: &Context, dc: HDC, rect: RECT, dpi: u32) {
     }
 }
 /// Draw the same panel into an owned bitmap for visual validation without screen capture.
-pub fn render_preview(path: &std::path::Path, snapshot: Arc<Mutex<Vec<Status>>>) -> Result<()> {
+pub fn render_preview(
+    path: &std::path::Path,
+    snapshot: Arc<Mutex<Vec<Status>>>,
+    rates: Rates,
+    budget: Arc<Budget>,
+) -> Result<()> {
     use std::io::Write;
     let width = 560;
-    let height = 104 + snapshot.lock().unwrap().len().min(12) as i32 * 76;
+    let height = 244 + snapshot.lock().unwrap().len().min(12) as i32 * 76;
     let mut info: BITMAPINFO = unsafe { zeroed() };
     info.bmiHeader = BITMAPINFOHEADER {
         biSize: size_of::<BITMAPINFOHEADER>() as u32,
@@ -518,8 +644,10 @@ pub fn render_preview(path: &std::path::Path, snapshot: Arc<Mutex<Vec<Status>>>)
         body: Cell::new(null_mut()),
         header: Cell::new(null_mut()),
         dpi: Cell::new(0),
-        speed: RefCell::new(RateAverage::new(Instant::now())),
-        rate: Cell::new(0.0),
+        history: RefCell::new(RateHistory::new(Instant::now(), Default::default())),
+        rates: Cell::new(rates),
+        traffic: Arc::new(Traffic::default()),
+        budget,
     };
     let result = (|| -> Result<()> {
         unsafe {

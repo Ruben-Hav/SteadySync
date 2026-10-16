@@ -120,20 +120,28 @@ pub fn run(files: usize, size: usize, rate: f64, file_limit: u32, tray: bool) ->
         .conn
         .execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")?;
     let snapshot = Arc::new(std::sync::Mutex::new(f.store.lock().unwrap().status()?));
+    let traffic = Arc::new(crate::rate::Traffic::default());
+    let budget = Arc::new(crate::bandwidth::Budget::new(&f.config, false));
     let _tray = if tray {
-        Some(crate::tray::Tray::start(snapshot.clone())?)
+        Some(crate::tray::Tray::start(
+            snapshot.clone(),
+            traffic.clone(),
+            budget.clone(),
+        )?)
     } else {
         None
     };
     let cancel = Arc::new(AtomicBool::new(false));
     let started = Instant::now();
     let cpu_started = cpu_ms()?;
-    let mut workers = Workers::start(
+    let mut workers = Workers::observed(
         f.config.clone(),
         f.store.clone(),
         f.log.clone(),
         vec![f.volume.clone()],
         cancel,
+        traffic.clone(),
+        budget,
     )?;
     let mut steady = None;
     let mut sample_at = Instant::now();
@@ -174,6 +182,11 @@ pub fn run(files: usize, size: usize, rate: f64, file_limit: u32, tray: bool) ->
     ensure!(
         status[0].copied_files == files as i64 && status[0].copied_bytes == (files * size) as i64,
         "Benchmark job/byte totals mismatch"
+    );
+    let live = traffic.totals();
+    ensure!(
+        live.files == files as u64 && live.bytes == (files * size) as u64,
+        "Live tray counters differ from verified copy totals"
     );
     let claim_transactions = f.store.lock().unwrap().claim_transactions;
     let report = Report {

@@ -1,3 +1,4 @@
+mod bandwidth;
 mod benchmark;
 mod config;
 mod copy;
@@ -5,6 +6,7 @@ mod engine;
 mod log;
 mod model;
 mod native;
+mod network;
 mod rate;
 mod selftest;
 mod speed_benchmark;
@@ -129,6 +131,9 @@ fn run() -> Result<()> {
         println!("Configuration is valid: {}", config_path.display());
         return Ok(());
     }
+    if flag(&args, "--network-probe") {
+        return network::diagnose(&config);
+    }
     if flag(&args, "--status") || value(&args, "--find-job")?.is_some() {
         let store = store::Store::read_only(&config.settings.state_file)?;
         if let Some(key) = value(&args, "--find-job")? {
@@ -164,10 +169,22 @@ fn run() -> Result<()> {
     }
     let snapshot = Arc::new(Mutex::new(Vec::new()));
     let once = flag(&args, "--once");
+    let traffic = Arc::new(rate::Traffic::default());
+    let adaptive = !once
+        && config.settings.adaptive_bandwidth
+        && config
+            .mappings
+            .iter()
+            .any(|m| network::unc_host(&m.remote).is_some());
+    let budget = Arc::new(bandwidth::Budget::new(&config, adaptive));
     let _tray = if once {
         None
     } else {
-        Some(tray::Tray::start(snapshot.clone())?)
+        Some(tray::Tray::start(
+            snapshot.clone(),
+            traffic.clone(),
+            budget.clone(),
+        )?)
     };
     log.write(
         "INFO",
@@ -176,7 +193,25 @@ fn run() -> Result<()> {
     if !background {
         println!("SteadySync Rust running. Ctrl+C requests a durable shutdown.");
     }
-    let result = engine::run(config, store.clone(), log.clone(), cancel, once, snapshot);
+    let _monitor = if adaptive {
+        Some(bandwidth::Monitor::start(
+            config.clone(),
+            traffic.clone(),
+            budget.clone(),
+            log.clone(),
+        )?)
+    } else {
+        None
+    };
+    let result = engine::run(
+        config,
+        store.clone(),
+        log.clone(),
+        cancel,
+        once,
+        snapshot,
+        (traffic, budget),
+    );
     let flushed = store.lock().unwrap().flush(true);
     log.write("INFO", "Engine stopped; durable claims remain recoverable");
     result.and(flushed)
@@ -252,7 +287,7 @@ fn validate_args(args: &[String]) -> Result<()> {
                 }
             }
             "--help" | "-h" | "/?" | "--self-test" | "--benchmark" | "--speed-benchmark"
-            | "--status" | "--check-config" | "--once" => {
+            | "--status" | "--check-config" | "--network-probe" | "--once" => {
                 modes += 1;
             }
             "--background" | "--minimized" => {}
@@ -277,11 +312,12 @@ fn validate_args(args: &[String]) -> Result<()> {
 }
 fn help() {
     println!(
-        r#"SteadySync Rust 2.2.3 - bounded-memory, eventually consistent NTFS-to-NAS backup
+        r#"SteadySync Rust 2.3.0 - bounded-memory, eventually consistent NTFS-to-NAS backup
 
   steadysync-rust.exe [--config <path>] [--once | --background | --minimized]
   steadysync-rust.exe [--config <path>] --check-config
   steadysync-rust.exe [--config <path>] --status
+  steadysync-rust.exe [--config <path>] --network-probe
   steadysync-rust.exe [--config <path>] --find-job <source-key-pattern>
   steadysync-rust.exe --probe [C:\]
   steadysync-rust.exe --open-id-probe <local-file>

@@ -2,6 +2,11 @@
 [settings]
 max_megabytes_per_second = 10.0
 max_files_per_second = 250
+# Rust background SMB runs adapt below the hard byte ceiling above.
+adaptive_bandwidth = true
+adaptive_start_megabytes_per_second = 0.5
+adaptive_min_megabytes_per_second = 0.125
+adaptive_latency_milliseconds = 10.0
 state_file = "C:\\ProgramData\\SteadySync\\state.db"
 log_file = "C:\\ProgramData\\SteadySync\\sync.log"
 

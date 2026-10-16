@@ -697,8 +697,30 @@ fn tray() -> Result<()> {
         ..Status::default()
     }]));
     let f = Fixture::new("tray", |_| {})?;
-    crate::tray::render_preview(&f.root.join("panel-preview.bmp"), snapshot.clone())?;
-    let tray = crate::tray::Tray::start(snapshot)?;
+    let traffic = Arc::new(crate::rate::Traffic::default());
+    let budget = Arc::new(crate::bandwidth::Budget::new(&f.config, false));
+    let rates = crate::rate::Rates {
+        current: crate::rate::Rate {
+            bytes: 10.25 * 1048576.0,
+            files: 125.0,
+        },
+        minute: crate::rate::Rate {
+            bytes: 8.0 * 1048576.0,
+            files: 100.0,
+        },
+        hour: crate::rate::Rate {
+            bytes: 6.5 * 1048576.0,
+            files: 80.0,
+        },
+        history_seconds: 153.0,
+    };
+    crate::tray::render_preview(
+        &f.root.join("panel-preview.bmp"),
+        snapshot.clone(),
+        rates,
+        budget.clone(),
+    )?;
+    let tray = crate::tray::Tray::start(snapshot, traffic, budget)?;
     drop(tray);
     Ok(())
 }

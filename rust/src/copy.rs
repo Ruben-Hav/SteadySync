@@ -1,8 +1,10 @@
 use crate::{
+    bandwidth::{Budget, Pacer, write_chunk},
     config::Config,
     log::Log,
     model::{Job, Source, Volume},
     native,
+    rate::Traffic,
     store::{Resolved, Store},
 };
 use anyhow::{Context, Result, ensure};
@@ -60,23 +62,20 @@ struct Window {
     used: u64,
 }
 pub struct Limiter {
-    bytes: Mutex<Window>,
+    bytes: Mutex<Pacer>,
     files: Mutex<Window>,
-    byte_limit: u64,
+    budget: Arc<Budget>,
     file_limit: u64,
 }
 impl Limiter {
-    pub fn new(config: &Config) -> Self {
+    pub fn new(config: &Config, budget: Arc<Budget>) -> Self {
         Self {
-            bytes: Mutex::new(Window {
-                start: Instant::now(),
-                used: 0,
-            }),
+            bytes: Mutex::new(Pacer::new(Instant::now())),
             files: Mutex::new(Window {
                 start: Instant::now(),
                 used: 0,
             }),
-            byte_limit: (config.settings.max_megabytes_per_second * 1024.0 * 1024.0) as u64,
+            budget,
             file_limit: config.settings.max_files_per_second as u64,
         }
     }
@@ -110,8 +109,21 @@ impl Limiter {
     fn file(&self, cancel: &AtomicBool) -> Result<()> {
         Self::wait(&self.files, self.file_limit, 1, cancel)
     }
-    fn bytes(&self, n: usize, cancel: &AtomicBool) -> Result<()> {
-        Self::wait(&self.bytes, self.byte_limit, n as u64, cancel)
+    fn bytes(&self, maximum: usize, cancel: &AtomicBool) -> Result<usize> {
+        loop {
+            ensure!(!cancel.load(Ordering::Relaxed), "Copy cancelled");
+            let rate = self.budget.rate();
+            let amount = maximum.min(write_chunk(rate));
+            let delay = self
+                .bytes
+                .lock()
+                .unwrap()
+                .delay(Instant::now(), rate, amount);
+            match delay {
+                None => return Ok(amount),
+                Some(delay) => std::thread::sleep(delay),
+            }
+        }
     }
 }
 
@@ -174,6 +186,7 @@ pub struct Copier {
     store: SharedStore,
     log: Arc<Log>,
     limiter: Limiter,
+    traffic: Arc<Traffic>,
     directories: Mutex<DirectoryCache>,
     destinations: Mutex<HashSet<String>>,
     destination_wake: Condvar,
@@ -187,9 +200,20 @@ impl Drop for BulkLease<'_> {
 }
 impl Copier {
     pub fn new(config: Arc<Config>, store: SharedStore, log: Arc<Log>) -> Self {
+        let budget = Arc::new(Budget::new(&config, false));
+        Self::observed(config, store, log, Arc::new(Traffic::default()), budget)
+    }
+    pub fn observed(
+        config: Arc<Config>,
+        store: SharedStore,
+        log: Arc<Log>,
+        traffic: Arc<Traffic>,
+        budget: Arc<Budget>,
+    ) -> Self {
         let limit = config.settings.directory_cache_entries;
         Self {
-            limiter: Limiter::new(&config),
+            limiter: Limiter::new(&config, budget),
+            traffic,
             config,
             store,
             log,
@@ -400,8 +424,13 @@ impl Copier {
             if n == 0 {
                 break;
             }
-            self.limiter.bytes(n, cancel)?;
-            output.write_all(&buffer[..n])?;
+            let mut offset = 0;
+            while offset < n {
+                let amount = self.limiter.bytes(n - offset, cancel)?;
+                output.write_all(&buffer[offset..offset + amount])?;
+                self.traffic.written(amount);
+                offset += amount;
+            }
             completed += n as i64;
             let yield_turn = large
                 && turn_bytes > 0
@@ -458,7 +487,9 @@ impl Copier {
         self.store
             .lock()
             .unwrap()
-            .complete(job, source.size, true, false)
+            .complete(job, source.size, true, false)?;
+        self.traffic.completed();
+        Ok(())
     }
     fn ignored(&self, path: &Path, relative: &Path) -> bool {
         let source = plain(path).to_lowercase();

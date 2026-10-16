@@ -19,7 +19,7 @@ From the repository root:
 .\rust\build.ps1 -Test -InteractiveTests
 ```
 
-The current package is staged in `artifacts/releases/2.2.3-rust/`. Unit tests can run
+The current package is staged in `artifacts/releases/2.3.0-rust/`. Unit tests can run
 without administrator rights. The interactive tests briefly create a native
 tray icon and require Explorer in the current desktop session.
 
@@ -111,15 +111,73 @@ snapshot. Building again does not automatically update that installation.
   fall back to the previous metadata path. Read-only is applied after publication.
 - The native Win32 tray provides a dark DPI-aware read-only status panel, with no
   webview or managed host. Its rounded white icon uses the original 4x4 coverage
-  antialiasing, generated once at startup. The panel and hover text show speed
-  averaged over the last minute, using the available history during startup.
-  Idle time is included; the fixed history adds about 2 KiB and no per-file work.
+  antialiasing, generated once at startup. The panel shows current MiB/s and
+  files/s, rolling one-minute MiB/s and files/min, and rolling one-hour MiB/s and
+  files/hour. Startup averages use the available history, shown in the panel;
+  idle time is included. Fixed history storage is about 113 KiB. Byte counters
+  count successful payload writes, including retries, without waiting for a
+  checkpoint; file counters count successfully published copies. These are
+  application rates, excluding SMB/VPN overhead, rather than NIC wire readings.
   Reparse points are skipped and
   destination deletion remains disabled. ACLs, alternate streams, exact hard-link topology, and a
   bootable disk image are outside the backup format.
 
 Changing a destination with outstanding jobs or configuring overlapping source
 and destination trees is rejected rather than reusing an unsafe partial path.
+
+## Conservative adaptive bandwidth
+
+Continuous SMB runs enable delay-aware application pacing by default. It borrows
+the feedback principle of OneDrive's automatic bandwidth management. Windows owns
+the SMB sockets; this is not native TCP LEDBAT or an exact percentage-of-capacity
+measurement. There is no unrestricted upload or separate speed test.
+
+```toml
+# Optional [settings] keys. The first value remains a hard ceiling.
+max_megabytes_per_second = 10.0
+adaptive_bandwidth = true
+adaptive_start_megabytes_per_second = 0.5
+adaptive_min_megabytes_per_second = 0.125
+adaptive_latency_milliseconds = 10.0
+```
+
+At the defaults, the controller starts at 0.5 MiB/s, measures configured NAS IPv4
+addresses with one small ICMP request per second per address, and waits at least
+30 healthy seconds before increasing. Increases are at most once per 15 seconds,
+by 5% or 0.125 MiB/s, whichever is larger, capped at 0.5 MiB/s per step. Growth
+also requires actual copies to use at least 70% of the existing allowance.
+With continuous healthy demand, reaching 10 MiB/s takes roughly 11 minutes.
+
+Two consecutive samples with at least 10 ms extra round-trip delay reduce the
+rate by 25%. A single sample with at least 40 ms extra delay halves it. Recovery
+waits at least 60 seconds. Unanswered/unsupported probes clamp the rate to at most
+0.5 MiB/s; a separate five-second watchdog does the same if monitoring stalls.
+The 0.125 MiB/s floor retains some progress. After 30 seconds without data writes,
+the next transfer starts cautiously again. Routes and cached gateway identity
+are rechecked every 15 seconds, with a cautious reset on path changes or resume.
+
+All workers share paced write credit, bounded to about 50 ms of the active limit
+(minimum 16 KiB, maximum 512 KiB), rather than accumulating a second of traffic.
+Changing the limit rechecks the write size, so a decrease cannot strand a larger
+waiting write. The monitor has one bounded thread and no SQLite connection.
+History is deliberately relearnt at startup; cached maximum speeds do not raise
+the starting rate. Limits, state and sampled delay are logged once per minute.
+
+ICMP can be filtered, deprioritized or differ from the SMB path. IPv6 or more
+than four resolved NAS addresses use the cautious fallback in this first
+version. The lowest observed delay is retained until a path reset/restart, so a
+lasting increase in base path latency can keep transfers slow. This is a
+conservative best-effort background policy, not a guarantee against interference.
+Local destinations, `--once`, and isolated benchmarks use fixed paced limits.
+Setting `adaptive_bandwidth = false` selects fixed pacing for continuous runs.
+
+`--config <path> --network-probe` prints read-only DNS, route and latency
+diagnostics without opening NAS files or the production database. The tray
+shows the effective limit and whether it is learning, adapting, yielding or
+using fallback.
+
+References: [OneDrive automatic management](https://learn.microsoft.com/en-us/sharepoint/use-group-policy#enable-automatic-upload-bandwidth-management-for-onedrive),
+[Windows LEDBAT/socket integration](https://techcommunity.microsoft.com/blog/networkingblog/ledbat-background-data-transfer-for-windows/3639278).
 
 ## Local memory and throughput benchmark
 
@@ -185,5 +243,7 @@ limitations and reproduction commands.
 `config.rs` parses configuration; `native.rs` contains the Win32/NTFS boundary;
 `store.rs` and `sql/` implement compatible durable state; `copy.rs` handles file
 versions/checkpoints/rate limits; `engine.rs` coordinates discovery and workers;
-`tray.rs` provides native UI. `selftest.rs` and `benchmark.rs` use isolated local
+`tray.rs` provides native UI; `rate.rs` owns live counters and bounded history;
+`bandwidth.rs` and `network.rs` implement adaptive pacing and read-only probes.
+`selftest.rs` and `benchmark.rs` use isolated local
 fixtures. Application inventory stays in SQLite instead of being loaded into RAM.

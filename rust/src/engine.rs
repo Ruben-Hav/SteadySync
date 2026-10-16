@@ -1,9 +1,11 @@
 use crate::{
+    bandwidth::Budget,
     config::Config,
     copy::{BUFFER_SIZE, Cancellation, Copier, CopyVolume, SharedStore, Wake},
     log::Log,
     model::{Job, Status, Volume},
     native::NtfsVolume,
+    rate::Traffic,
 };
 use anyhow::{Result, anyhow};
 use std::{
@@ -42,7 +44,33 @@ impl Workers {
         volumes: Vec<CopyVolume>,
         cancel: Cancellation,
     ) -> Result<Self> {
-        let copier = Arc::new(Copier::new(config.clone(), store.clone(), log));
+        let budget = Arc::new(Budget::new(&config, false));
+        Self::observed(
+            config,
+            store,
+            log,
+            volumes,
+            cancel,
+            Arc::new(Traffic::default()),
+            budget,
+        )
+    }
+    pub fn observed(
+        config: Arc<Config>,
+        store: SharedStore,
+        log: Arc<Log>,
+        volumes: Vec<CopyVolume>,
+        cancel: Cancellation,
+        traffic: Arc<Traffic>,
+        budget: Arc<Budget>,
+    ) -> Result<Self> {
+        let copier = Arc::new(Copier::observed(
+            config.clone(),
+            store.clone(),
+            log,
+            traffic,
+            budget,
+        ));
         let wake = Arc::new(Wake::new());
         let (sender, receiver) = mpsc::sync_channel::<Job>(config.settings.copy_workers);
         let receiver = Arc::new(Mutex::new(receiver));
@@ -251,7 +279,9 @@ pub fn run(
     cancel: Cancellation,
     once: bool,
     snapshot: Arc<Mutex<Vec<Status>>>,
+    live: (Arc<Traffic>, Arc<Budget>),
 ) -> Result<()> {
+    let (traffic, budget) = live;
     if let Err(e) = crate::native::backup_privilege() {
         log.write("WARN", &format!("Backup privilege unavailable: {e}"));
     }
@@ -340,12 +370,14 @@ pub fn run(
             root: Some(v.ntfs.root_handle.clone()),
         })
         .collect();
-    let mut workers = Workers::start(
+    let mut workers = Workers::observed(
         config.clone(),
         store.clone(),
         log.clone(),
         copies,
         cancel.clone(),
+        traffic,
+        budget,
     )?;
     let mut status_at = Instant::now();
     let mut summary_at = Instant::now();

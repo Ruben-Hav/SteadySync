@@ -37,6 +37,10 @@ pub struct Settings {
     pub copy_turn_megabytes: u32,
     pub file_metadata_fast_path: bool,
     pub flush_small_files: bool,
+    pub adaptive_bandwidth: bool,
+    pub adaptive_start_megabytes_per_second: f64,
+    pub adaptive_min_megabytes_per_second: f64,
+    pub adaptive_latency_milliseconds: f64,
 }
 impl Default for Settings {
     fn default() -> Self {
@@ -68,6 +72,10 @@ impl Default for Settings {
             copy_turn_megabytes: 32,
             file_metadata_fast_path: true,
             flush_small_files: true,
+            adaptive_bandwidth: true,
+            adaptive_start_megabytes_per_second: 0.5,
+            adaptive_min_megabytes_per_second: 0.125,
+            adaptive_latency_milliseconds: 10.0,
         }
     }
 }
@@ -155,7 +163,7 @@ impl Settings {
     pub fn validate(&self) -> Result<()> {
         ensure!(
             self.max_megabytes_per_second.is_finite()
-                && self.max_megabytes_per_second > 0.0
+                && self.max_megabytes_per_second >= 1.0 / 1_048_576.0
                 && self.max_megabytes_per_second <= 1_048_576.0,
             "Invalid max_megabytes_per_second"
         );
@@ -165,6 +173,16 @@ impl Settings {
                 && self.copy_checkpoint_megabytes >= 1
                 && self.idle_poll_seconds >= 1,
             "Invalid rate, baseline allowance, checkpoint or polling interval"
+        );
+        ensure!(
+            self.adaptive_start_megabytes_per_second.is_finite()
+                && self.adaptive_min_megabytes_per_second.is_finite()
+                && self.adaptive_latency_milliseconds.is_finite()
+                && (0.001..=1024.0).contains(&self.adaptive_min_megabytes_per_second)
+                && (self.adaptive_min_megabytes_per_second..=1024.0)
+                    .contains(&self.adaptive_start_megabytes_per_second)
+                && (1.0..=100.0).contains(&self.adaptive_latency_milliseconds),
+            "Invalid adaptive bandwidth limits"
         );
         ensure!(
             (1..=8).contains(&self.copy_workers)

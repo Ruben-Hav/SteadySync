@@ -22,7 +22,7 @@ if ($InteractiveTests) {
     & $binary --self-test
     if ($LASTEXITCODE -ne 0) { throw 'Interactive Rust self-tests failed.' }
 }
-$package = Join-Path $projectRoot 'artifacts\releases\2.2.1-rust'
+$package = Join-Path $projectRoot 'artifacts\releases\2.2.2-rust'
 New-Item -ItemType Directory -Path $package -Force | Out-Null
 Copy-Item -LiteralPath $binary -Destination (Join-Path $package 'steadysync-rust.exe')
 Copy-Item -LiteralPath (Join-Path $projectRoot 'config.example.toml') -Destination $package

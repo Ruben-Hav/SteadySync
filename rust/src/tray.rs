@@ -612,23 +612,23 @@ unsafe fn make_icon() -> Result<HICON> {
         "Unable to allocate tray glyph"
     );
     let pixels = unsafe { std::slice::from_raw_parts_mut(pointer as *mut u32, 32 * 32) };
-    pixels.fill(0);
-    for y in 13..27 {
-        for x in 4..28 {
-            if x == 4 || x == 27 || y == 13 || y == 26 {
-                pixels[y * 32 + x] = 0xffeeeeee;
+    // Match the original C# glyph, including 4x4 coverage and premultiplied white
+    // edges. Rasterize once into the existing bitmap; no render loop or cache.
+    const SAMPLES: usize = 4;
+    for pixel_y in 0..32 {
+        for pixel_x in 0..32 {
+            let mut covered = 0u32;
+            for sample_y in 0..SAMPLES {
+                for sample_x in 0..SAMPLES {
+                    let x = pixel_x as f64 + (sample_x as f64 + 0.5) / SAMPLES as f64;
+                    let y = pixel_y as f64 + (sample_y as f64 + 0.5) / SAMPLES as f64;
+                    covered += u32::from(contains_tray_glyph(x, y));
+                }
             }
+            let alpha = (covered * 255 + 8) / (SAMPLES * SAMPLES) as u32;
+            pixels[pixel_y * 32 + pixel_x] = alpha * 0x01010101;
         }
     }
-    for y in 3..19 {
-        pixels[y * 32 + 15] = 0xffffffff;
-        pixels[y * 32 + 16] = 0xffffffff;
-    }
-    for i in 0..6 {
-        pixels[(14 + i) * 32 + 10 + i] = 0xffffffff;
-        pixels[(14 + i) * 32 + 21 - i] = 0xffffffff;
-    }
-    pixels[22 * 32 + 23] = 0xffffffff;
     let mask = unsafe { CreateBitmap(32, 32, 1, 1, null()) };
     if mask.is_null() {
         unsafe { DeleteObject(color) };
@@ -649,4 +649,35 @@ unsafe fn make_icon() -> Result<HICON> {
     };
     ensure!(!icon.is_null(), "Unable to create tray glyph");
     Ok(icon)
+}
+
+fn contains_tray_glyph(x: f64, y: f64) -> bool {
+    let drive = inside_rounded_rectangle(x, y, [2.5, 17.0, 29.5, 29.0], 3.2)
+        && !inside_rounded_rectangle(x, y, [4.8, 19.3, 27.2, 26.7], 1.2);
+    let arrow = distance_to_segment(x, y, (16.0, 2.5), (16.0, 15.0)) <= 1.2
+        || distance_to_segment(x, y, (10.5, 9.5), (16.0, 15.0)) <= 1.2
+        || distance_to_segment(x, y, (21.5, 9.5), (16.0, 15.0)) <= 1.2;
+    let indicator = (x - 24.0).powi(2) + (y - 23.0).powi(2) <= 1.55 * 1.55;
+    drive || arrow || indicator
+}
+
+fn inside_rounded_rectangle(x: f64, y: f64, bounds: [f64; 4], radius: f64) -> bool {
+    let [left, top, right, bottom] = bounds;
+    if x < left || x > right || y < top || y > bottom {
+        return false;
+    }
+    let nearest_x = x.clamp(left + radius, right - radius);
+    let nearest_y = y.clamp(top + radius, bottom - radius);
+    (x - nearest_x).powi(2) + (y - nearest_y).powi(2) <= radius * radius
+}
+
+fn distance_to_segment(x: f64, y: f64, first: (f64, f64), second: (f64, f64)) -> f64 {
+    let segment_x = second.0 - first.0;
+    let segment_y = second.1 - first.1;
+    let length_squared = segment_x * segment_x + segment_y * segment_y;
+    let projection =
+        (((x - first.0) * segment_x + (y - first.1) * segment_y) / length_squared).clamp(0.0, 1.0);
+    let nearest_x = first.0 + projection * segment_x;
+    let nearest_y = first.1 + projection * segment_y;
+    ((x - nearest_x).powi(2) + (y - nearest_y).powi(2)).sqrt()
 }

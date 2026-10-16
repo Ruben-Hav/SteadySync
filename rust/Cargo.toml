@@ -1,6 +1,6 @@
 [package]
 name = "steadysync-rust"
-version = "2.2.1"
+version = "2.2.2"
 edition = "2024"
 rust-version = "1.85"
 description = "Bounded-memory, restart-safe NTFS to NAS backup"

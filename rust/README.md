@@ -19,7 +19,7 @@ From the repository root:
 .\rust\build.ps1 -Test -InteractiveTests
 ```
 
-The current package is staged in `artifacts/releases/2.2.1-rust/`. Unit tests can run
+The current package is staged in `artifacts/releases/2.2.2-rust/`. Unit tests can run
 without administrator rights. The interactive tests briefly create a native
 tray icon and require Explorer in the current desktop session.
 
@@ -110,8 +110,9 @@ snapshot. Building again does not automatically update that installation.
   and last-write time are combined through the open handle; unsupported servers
   fall back to the previous metadata path. Read-only is applied after publication.
 - The native Win32 tray provides a dark DPI-aware read-only status panel, with no
-  webview or managed host. Reparse points are skipped and destination deletion
-  remains disabled. ACLs, alternate streams, exact hard-link topology, and a
+  webview or managed host. Its rounded white icon uses the original 4x4 coverage
+  antialiasing, generated once at startup. Reparse points are skipped and
+  destination deletion remains disabled. ACLs, alternate streams, exact hard-link topology, and a
   bootable disk image are outside the backup format.
 
 Changing a destination with outstanding jobs or configuring overlapping source

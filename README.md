@@ -1,4 +1,4 @@
-# SteadySync 2.2.1
+# SteadySync 2.2.2
 
 SteadySync is a Windows-only, restart-safe, eventually consistent backup engine for copying entire NTFS volumes to a NAS.
 
@@ -19,11 +19,11 @@ retained as the reference. Neither build command changes the installed startup t
 
 ```powershell
 .\rust\build.ps1 -Test -InteractiveTests
-.\artifacts\releases\2.2.1-rust\steadysync-rust.exe --config .\config.toml --check-config
+.\artifacts\releases\2.2.2-rust\steadysync-rust.exe --config .\config.toml --check-config
 ```
 
 See the Rust README for elevated live-run and background commands. The staged
-Rust executable is `artifacts/releases/2.2.1-rust/steadysync-rust.exe`. The measured
+Rust executable is `artifacts/releases/2.2.2-rust/steadysync-rust.exe`. The measured
 small-file changes and their trade-offs are in
 [`rust/SMALL-FILE-REPORT.md`](rust/SMALL-FILE-REPORT.md).
 
@@ -216,7 +216,7 @@ are in `benchmarks/results/`. See `benchmarks/README.md` for reproduction comman
 - `benchmarks/`: benchmark tooling, original baseline source, and `REPORT.md`.
 - `artifacts/`: ignored local releases, deployment backups, and legacy state.
 
-The Rust package is in `artifacts/releases/2.2.1-rust/`. The retained C# 2.2.0 builds are in `artifacts/releases/2.2.0-aot/` and
+The Rust package is in `artifacts/releases/2.2.2-rust/`. The retained C# 2.2.0 builds are in `artifacts/releases/2.2.0-aot/` and
 `artifacts/releases/2.2.0-jit/`. The previous 2.1.1 release is in
 `artifacts/releases/2.1.1/`. Local logs and 1.x checkpoints are archived under
 `artifacts/legacy/runtime/`; the installed runtime keeps its separate state.

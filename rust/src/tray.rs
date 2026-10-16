@@ -1,8 +1,8 @@
 //! Native Win32 tray and read-only status panel; no webview or GUI framework.
-use crate::{model::Status, native::wide};
+use crate::{model::Status, native::wide, rate::RateAverage};
 use anyhow::{Result, anyhow, ensure};
 use std::{
-    cell::Cell,
+    cell::{Cell, RefCell},
     mem::{size_of, zeroed},
     ptr::{null, null_mut},
     sync::{Arc, Mutex, mpsc},
@@ -30,10 +30,8 @@ struct Context {
     body: Cell<HFONT>,
     header: Cell<HFONT>,
     dpi: Cell<u32>,
-    previous_bytes: Cell<i64>,
-    previous_at: Cell<Instant>,
+    speed: RefCell<RateAverage>,
     rate: Cell<f64>,
-    sampled: Cell<bool>,
 }
 impl Tray {
     pub fn start(snapshot: Arc<Mutex<Vec<Status>>>) -> Result<Self> {
@@ -110,10 +108,8 @@ unsafe fn create(snapshot: Arc<Mutex<Vec<Status>>>) -> Result<(HWND, Box<Context
         body: Cell::new(null_mut()),
         header: Cell::new(null_mut()),
         dpi: Cell::new(0),
-        previous_bytes: Cell::new(0),
-        previous_at: Cell::new(Instant::now()),
+        speed: RefCell::new(RateAverage::new(Instant::now())),
         rate: Cell::new(0.0),
-        sampled: Cell::new(false),
     });
     let window = unsafe {
         CreateWindowExW(
@@ -250,21 +246,14 @@ unsafe fn refresh(context: &Context, window: HWND) {
     let statuses = context.snapshot.lock().unwrap().clone();
     let bytes = statuses.iter().map(|s| s.copied_bytes).sum::<i64>();
     let durable = bytes + statuses.iter().map(|s| s.partial_bytes).sum::<i64>();
-    let elapsed = context.previous_at.get().elapsed().as_secs_f64();
-    if !context.sampled.get() && !statuses.is_empty() {
-        context.sampled.set(true);
-        context.previous_bytes.set(durable);
-        context.previous_at.set(Instant::now());
-    } else if elapsed >= 1.0 {
+    if !statuses.is_empty() {
         context
             .rate
-            .set((durable - context.previous_bytes.get()).max(0) as f64 / elapsed);
-        context.previous_bytes.set(durable);
-        context.previous_at.set(Instant::now());
+            .set(context.speed.borrow_mut().sample(Instant::now(), durable));
     }
     let pending = statuses.iter().map(|s| s.pending + s.retrying).sum::<i64>();
     let tip = format!(
-        "SteadySync · {} queued · {:.1} MiB/s · {} copied",
+        "SteadySync · {} queued · {:.1} MiB/s (1m avg) · {} copied",
         pending,
         context.rate.get() / 1048576.0,
         bytes_text(bytes)
@@ -457,7 +446,7 @@ unsafe fn draw_panel(context: &Context, dc: HDC, rect: RECT, dpi: u32) {
     let statuses = context.snapshot.lock().unwrap().clone();
     let copied = statuses.iter().map(|s| s.copied_bytes).sum::<i64>();
     let mut lines = vec![format!(
-        "Running · {:.1} MiB/s · {} copied",
+        "Running · {:.1} MiB/s (1m avg) · {} copied",
         context.rate.get() / 1048576.0,
         bytes_text(copied)
     )];
@@ -529,10 +518,8 @@ pub fn render_preview(path: &std::path::Path, snapshot: Arc<Mutex<Vec<Status>>>)
         body: Cell::new(null_mut()),
         header: Cell::new(null_mut()),
         dpi: Cell::new(0),
-        previous_bytes: Cell::new(0),
-        previous_at: Cell::new(Instant::now()),
+        speed: RefCell::new(RateAverage::new(Instant::now())),
         rate: Cell::new(0.0),
-        sampled: Cell::new(false),
     };
     let result = (|| -> Result<()> {
         unsafe {

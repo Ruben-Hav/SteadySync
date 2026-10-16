@@ -2,6 +2,7 @@
 use crate::config::Config;
 use anyhow::{Result, ensure};
 use serde::Serialize;
+use sha2::{Digest, Sha256};
 use std::{
     collections::BTreeSet,
     mem::size_of,
@@ -20,6 +21,7 @@ pub struct Path {
     pub route_key: Vec<u32>,
     pub gateway: Option<Ipv4Addr>,
     pub complete: bool,
+    pub profile_key: Option<String>,
 }
 pub struct Probe {
     handle: HANDLE,
@@ -100,9 +102,32 @@ impl Probe {
             .as_ref()
             .and_then(|r| (r.dwForwardNextHop != 0).then(|| ip(r.dwForwardNextHop)));
         let mut key = Vec::with_capacity(24);
+        let mut profile_key = None;
         if let Some(r) = underlay {
             key.extend([r.dwForwardIfIndex, r.dwForwardNextHop]);
-            self.gateway_identity(&r, &mut key);
+            if let Some(mac) = self.gateway_identity(&r, &mut key) {
+                let mut interface = MIB_IF_ROW2 {
+                    InterfaceIndex: r.dwForwardIfIndex,
+                    ..Default::default()
+                };
+                if unsafe { GetIfEntry2(&mut interface) } == 0 && complete {
+                    // Adapter indices may change after reboot. Persist a digest
+                    // of stable interface identity, gateway and ordered NAS IPs.
+                    let guid = interface.InterfaceGuid;
+                    let mut hash = Sha256::new();
+                    hash.update(b"SteadySync/network/v1");
+                    hash.update(guid.data1.to_le_bytes());
+                    hash.update(guid.data2.to_le_bytes());
+                    hash.update(guid.data3.to_le_bytes());
+                    hash.update(guid.data4);
+                    hash.update(r.dwForwardNextHop.to_ne_bytes());
+                    hash.update(mac);
+                    for target in &targets {
+                        hash.update(target.octets());
+                    }
+                    profile_key = Some(format!("{:x}", hash.finalize()));
+                }
+            }
         } else {
             complete = false;
         }
@@ -119,18 +144,23 @@ impl Probe {
             route_key: key,
             gateway,
             complete,
+            profile_key: if complete { profile_key } else { None },
         }
     }
-    fn gateway_identity(&mut self, route: &MIB_IPFORWARDROW, key: &mut Vec<u32>) {
+    fn gateway_identity(
+        &mut self,
+        route: &MIB_IPFORWARDROW,
+        key: &mut Vec<u32>,
+    ) -> Option<[u8; 8]> {
         let mut bytes = size_of_val(&*self.table) as u32;
         if unsafe { GetIpNetTable(self.table.as_mut_ptr().cast(), &mut bytes, 0) } != 0 {
-            return;
+            return None;
         }
         let table = self.table.as_ptr().cast::<MIB_IPNETTABLE>();
         let count = unsafe { (*table).dwNumEntries } as usize;
         let offset = std::mem::offset_of!(MIB_IPNETTABLE, table);
         if count > (bytes as usize).saturating_sub(offset) / size_of::<MIB_IPNETROW_LH>() {
-            return;
+            return None;
         }
         let rows = unsafe {
             std::slice::from_raw_parts(
@@ -144,11 +174,16 @@ impl Probe {
             key.push(row.dwPhysAddrLen);
             let mut mac = [0; 8];
             let length = (row.dwPhysAddrLen as usize).min(mac.len());
+            if length < 6 {
+                return None;
+            }
             mac[..length].copy_from_slice(&row.bPhysAddr[..length]);
             for chunk in mac.chunks_exact(4) {
                 key.push(u32::from_ne_bytes(chunk.try_into().unwrap()));
             }
+            return Some(mac);
         }
+        None
     }
 }
 impl Drop for Probe {
@@ -187,7 +222,8 @@ pub fn diagnose(config: &Config) -> Result<()> {
     println!(
         "{}",
         serde_json::to_string_pretty(&serde_json::json!({
-            "path": path, "samples": samples, "configured_ceiling_mib_s": config.settings.max_megabytes_per_second,
+            "path": path, "samples": samples,
+            "fixed_ceiling_mib_s": if config.settings.adaptive_bandwidth { None } else { Some(config.settings.max_megabytes_per_second) },
             "adaptive_enabled": config.settings.adaptive_bandwidth,
             "note": "Read-only ICMP and route checks; no NAS files are opened or changed."
         }))?

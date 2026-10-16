@@ -19,7 +19,7 @@ From the repository root:
 .\rust\build.ps1 -Test -InteractiveTests
 ```
 
-The current package is staged in `artifacts/releases/2.3.0-rust/`. Unit tests can run
+The current package is staged in `artifacts/releases/2.3.1-rust/`. Unit tests can run
 without administrator rights. The interactive tests briefly create a native
 tray icon and require Explorer in the current desktop session.
 
@@ -127,18 +127,19 @@ and destination trees is rejected rather than reusing an unsafe partial path.
 
 ## Conservative adaptive bandwidth
 
-Continuous SMB runs enable delay-aware application pacing by default. It borrows
+Continuous SMB runs enable uncapped delay-aware application pacing by default. It borrows
 the feedback principle of OneDrive's automatic bandwidth management. Windows owns
 the SMB sockets; this is not native TCP LEDBAT or an exact percentage-of-capacity
 measurement. There is no unrestricted upload or separate speed test.
 
 ```toml
-# Optional [settings] keys. The first value remains a hard ceiling.
-max_megabytes_per_second = 10.0
+# Optional [settings] keys. Adaptive mode has no fixed byte ceiling.
 adaptive_bandwidth = true
 adaptive_start_megabytes_per_second = 0.5
 adaptive_min_megabytes_per_second = 0.125
 adaptive_latency_milliseconds = 10.0
+# Only used in fixed mode (adaptive_bandwidth = false) and local benchmarks:
+# max_megabytes_per_second = 10.0
 ```
 
 At the defaults, the controller starts at 0.5 MiB/s, measures configured NAS IPv4
@@ -146,7 +147,8 @@ addresses with one small ICMP request per second per address, and waits at least
 30 healthy seconds before increasing. Increases are at most once per 15 seconds,
 by 5% or 0.125 MiB/s, whichever is larger, capped at 0.5 MiB/s per step. Growth
 also requires actual copies to use at least 70% of the existing allowance.
-With continuous healthy demand, reaching 10 MiB/s takes roughly 11 minutes.
+With continuous healthy demand, reaching 10 MiB/s takes roughly 11 minutes on a
+new network; growth continues beyond that rate while conditions permit it.
 
 Two consecutive samples with at least 10 ms extra round-trip delay reduce the
 rate by 25%. A single sample with at least 40 ms extra delay halves it. Recovery
@@ -158,10 +160,31 @@ are rechecked every 15 seconds, with a cautious reset on path changes or resume.
 
 All workers share paced write credit, bounded to about 50 ms of the active limit
 (minimum 16 KiB, maximum 512 KiB), rather than accumulating a second of traffic.
-Changing the limit rechecks the write size, so a decrease cannot strand a larger
-waiting write. The monitor has one bounded thread and no SQLite connection.
-History is deliberately relearnt at startup; cached maximum speeds do not raise
-the starting rate. Limits, state and sampled delay are logged once per minute.
+Changing the pacing rate rechecks the write size, so a decrease cannot strand a
+larger waiting write. The monitor has one bounded thread and reuses the engine's
+SQLite connection through short, opportunistic locks. It never holds a database
+lock over DNS or latency probes. Pacing, state and sampled delay are logged once
+per minute. The legacy `max_megabytes_per_second` setting is ignored by adaptive
+mode, including when an existing configuration still contains `10.0`.
+
+A `network_history` table retains at most 32 observations keyed by a SHA-256
+digest of adapter GUID, gateway identity and resolved NAS addresses. Adapter
+indices are not treated as persistent identity. Missing reliable identity
+disables persistence, while adaptive feedback continues normally. No network
+names, credentials or separate file inventory are stored in this table.
+
+Observations record baseline delay, recent comfortable payload rate, confidence
+and timestamp. Startup still begins at 0.5 MiB/s and remeasures delay. After ten
+valid samples and 30 healthy seconds, fresh matching history can accelerate
+paced recovery toward half the prior comfortable rate (one day old or less),
+or a quarter (one to three days old). Recovery steps remain at most 0.5 MiB/s,
+at most once per five seconds. Beyond that hint, ordinary adaptive growth
+continues without a fixed ceiling. This is a hint, not a capacity estimate.
+Stale/future/invalid observations, changed base delay and low confidence disable
+accelerated recovery. History expires after seven days. Congestion or missing
+probes cancels acceleration and invalidates trust; healthy observations are
+checkpointed about once per minute, with additional writes on path/confidence
+changes. Quiet or partially warmed samples do not overwrite useful history.
 
 ICMP can be filtered, deprioritized or differ from the SMB path. IPv6 or more
 than four resolved NAS addresses use the cautious fallback in this first
@@ -173,8 +196,10 @@ Setting `adaptive_bandwidth = false` selects fixed pacing for continuous runs.
 
 `--config <path> --network-probe` prints read-only DNS, route and latency
 diagnostics without opening NAS files or the production database. The tray
-shows the effective limit and whether it is learning, adapting, yielding or
-using fallback.
+shows the current pacing rate and whether it is learning, adapting, yielding or
+using fallback. Each mapping has a compact card with a friendly scan-status
+badge, destination path, queue/retry counts, copied totals, failed and locked
+counts. Numbers use grouping; long destination paths keep path ellipsis.
 
 References: [OneDrive automatic management](https://learn.microsoft.com/en-us/sharepoint/use-group-policy#enable-automatic-upload-bandwidth-management-for-onedrive),
 [Windows LEDBAT/socket integration](https://techcommunity.microsoft.com/blog/networkingblog/ledbat-background-data-transfer-for-windows/3639278).

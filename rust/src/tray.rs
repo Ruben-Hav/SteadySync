@@ -366,7 +366,7 @@ unsafe fn show_panel(context: &Context, window: HWND) {
     let dpi = unsafe { GetDpiForWindow(window) }.max(96);
     let count = context.snapshot.lock().unwrap().len().min(12);
     let width = (560 * dpi / 96) as i32;
-    let height = ((244 + count as u32 * 76) * dpi / 96) as i32;
+    let height = ((244 + count as u32 * 120) * dpi / 96) as i32;
     let x = (anchor.right - width)
         .max(info.rcWork.left)
         .min((info.rcWork.right - width).max(info.rcWork.left));
@@ -395,6 +395,16 @@ unsafe fn fill(dc: HDC, rect: &RECT, color: u32) {
     };
 }
 unsafe fn text(dc: HDC, value: &str, mut rect: RECT, font: HFONT, color: u32) {
+    unsafe { text_aligned(dc, value, &mut rect, font, color, DT_LEFT | DT_END_ELLIPSIS) };
+}
+unsafe fn text_aligned(
+    dc: HDC,
+    value: &str,
+    rect: &mut RECT,
+    font: HFONT,
+    color: u32,
+    alignment: u32,
+) {
     let value = wide(value);
     let old = unsafe { SelectObject(dc, font) };
     unsafe {
@@ -404,11 +414,202 @@ unsafe fn text(dc: HDC, value: &str, mut rect: RECT, font: HFONT, color: u32) {
             dc,
             value.as_ptr(),
             -1,
-            &mut rect,
-            DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX,
+            rect,
+            alignment | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX,
         );
         SelectObject(dc, old)
     };
+}
+fn count_text(value: i64) -> String {
+    let digits = value.unsigned_abs().to_string();
+    let mut text = String::with_capacity(digits.len() + digits.len() / 3 + 1);
+    if value < 0 {
+        text.push('-');
+    }
+    for (i, c) in digits.chars().enumerate() {
+        if i > 0 && (digits.len() - i) % 3 == 0 {
+            text.push(',');
+        }
+        text.push(c);
+    }
+    text
+}
+fn mapping_state(status: &Status) -> String {
+    let state = match status.baseline_state.as_str() {
+        "running" => "Initial scan",
+        "repair" => "Repair scan",
+        "complete" if status.journal_gap => "Repair pending",
+        "complete" if status.pending + status.retrying > 0 => "Syncing",
+        "complete" => "Up to date",
+        _ => "Waiting",
+    };
+    if status.journal_gap && status.baseline_state != "repair" && state != "Repair pending" {
+        format!("{state} · repair pending")
+    } else {
+        state.to_string()
+    }
+}
+unsafe fn round_fill(dc: HDC, rect: RECT, radius: i32, color: u32) {
+    let region = unsafe {
+        CreateRoundRectRgn(
+            rect.left,
+            rect.top,
+            rect.right + 1,
+            rect.bottom + 1,
+            radius,
+            radius,
+        )
+    };
+    let brush = unsafe { CreateSolidBrush(color) };
+    unsafe {
+        FillRgn(dc, region, brush);
+        DeleteObject(region);
+        DeleteObject(brush);
+    }
+}
+unsafe fn mapping_card(context: &Context, dc: HDC, s: &Status, rect: RECT, top: i32, dpi: u32) {
+    let scale = |n: i32| n * dpi as i32 / 96;
+    let card = RECT {
+        left: scale(14),
+        top: scale(top),
+        right: rect.right - scale(14),
+        bottom: scale(top + 110),
+    };
+    unsafe {
+        round_fill(dc, card, scale(12), 0x00393939);
+        round_fill(
+            dc,
+            RECT {
+                left: card.left + scale(1),
+                top: card.top + scale(1),
+                right: card.right - scale(1),
+                bottom: card.bottom - scale(1),
+            },
+            scale(11),
+            0x00282828,
+        );
+    }
+    let left = card.left + scale(12);
+    let right = card.right - scale(12);
+    let title = format!("Drive {}", s.local_root.trim_end_matches(['\\', '/']));
+    let state = mapping_state(s);
+    let label = wide(&state);
+    let mut extent: SIZE = unsafe { zeroed() };
+    let old = unsafe { SelectObject(dc, context.header.get()) };
+    unsafe {
+        GetTextExtentPoint32W(dc, label.as_ptr(), label.len() as i32 - 1, &mut extent);
+        SelectObject(dc, old);
+    }
+    let pill = RECT {
+        left: (right - extent.cx - scale(20)).max(left + scale(120)),
+        top: card.top + scale(8),
+        right,
+        bottom: card.top + scale(31),
+    };
+    unsafe {
+        round_fill(dc, pill, scale(10), 0x0046382a);
+        text(
+            dc,
+            &state,
+            RECT {
+                left: pill.left + scale(10),
+                right: pill.right - scale(10),
+                ..pill
+            },
+            context.header.get(),
+            0x00dfb477,
+        );
+        text(
+            dc,
+            &title,
+            RECT {
+                left,
+                top: card.top + scale(8),
+                right: pill.left - scale(8),
+                bottom: card.top + scale(31),
+            },
+            context.header.get(),
+            0x00f3f3f3,
+        );
+        text_aligned(
+            dc,
+            &s.remote_root,
+            &mut RECT {
+                left,
+                top: card.top + scale(34),
+                right,
+                bottom: card.top + scale(54),
+            },
+            context.body.get(),
+            0x009c9c9c,
+            DT_LEFT | DT_PATH_ELLIPSIS,
+        );
+    }
+    let middle = (left + right) / 2;
+    let queue = format!(
+        "{} queued · {} retry",
+        count_text(s.pending),
+        count_text(s.retrying)
+    );
+    let copied = format!("{} copied", bytes_text(s.copied_bytes));
+    let files = format!("{} files copied", count_text(s.copied_files));
+    let errors = format!(
+        "{} failed · {} locked",
+        count_text(s.failed),
+        count_text(s.skipped_locked)
+    );
+    unsafe {
+        text(
+            dc,
+            &queue,
+            RECT {
+                left,
+                top: card.top + scale(58),
+                right: middle + scale(30),
+                bottom: card.top + scale(80),
+            },
+            context.body.get(),
+            0x00cecece,
+        );
+        text_aligned(
+            dc,
+            &copied,
+            &mut RECT {
+                left: middle + scale(30),
+                top: card.top + scale(58),
+                right,
+                bottom: card.top + scale(80),
+            },
+            context.body.get(),
+            0x00cecece,
+            DT_RIGHT | DT_END_ELLIPSIS,
+        );
+        text(
+            dc,
+            &files,
+            RECT {
+                left,
+                top: card.top + scale(82),
+                right: middle,
+                bottom: card.top + scale(102),
+            },
+            context.body.get(),
+            0x00adadad,
+        );
+        text_aligned(
+            dc,
+            &errors,
+            &mut RECT {
+                left: middle,
+                top: card.top + scale(82),
+                right,
+                bottom: card.top + scale(102),
+            },
+            context.body.get(),
+            if s.failed > 0 { 0x0082b5e3 } else { 0x00adadad },
+            DT_RIGHT | DT_END_ELLIPSIS,
+        );
+    }
 }
 unsafe fn paint(context: &Context, window: HWND) {
     let mut paint: PAINTSTRUCT = unsafe { zeroed() };
@@ -556,7 +757,7 @@ unsafe fn draw_panel(context: &Context, dc: HDC, rect: RECT, dpi: u32) {
         text(
             dc,
             &format!(
-                "Network: {} · limit {:.2} MiB/s",
+                "Network: {} · pacing {:.2} MiB/s",
                 context.budget.state().text(),
                 context.budget.rate() as f64 / MIB
             ),
@@ -570,41 +771,8 @@ unsafe fn draw_panel(context: &Context, dc: HDC, rect: RECT, dpi: u32) {
             0x00dfb477,
         );
     }
-    let mut lines = Vec::new();
-    for s in statuses.iter().take(12) {
-        lines.push(format!("{}  →  {}", s.local_root, s.remote_root));
-        lines.push(format!(
-            "{} · {} queued · {} retry · {} failed",
-            s.baseline_state, s.pending, s.retrying, s.failed
-        ));
-        lines.push(format!(
-            "{} files copied · {} · {} locked{}",
-            s.copied_files,
-            bytes_text(s.copied_bytes),
-            s.skipped_locked,
-            if s.journal_gap {
-                " · repair required"
-            } else {
-                ""
-            }
-        ));
-    }
-    for (i, line) in lines.iter().enumerate() {
-        let top = scale(230 + i as i32 * 25);
-        unsafe {
-            text(
-                dc,
-                line,
-                RECT {
-                    left: scale(18),
-                    top,
-                    right: rect.right - scale(14),
-                    bottom: top + scale(25),
-                },
-                context.body.get(),
-                0x00cecece,
-            )
-        };
+    for (i, s) in statuses.iter().take(12).enumerate() {
+        unsafe { mapping_card(context, dc, s, rect, 230 + i as i32 * 120, dpi) };
     }
 }
 /// Draw the same panel into an owned bitmap for visual validation without screen capture.
@@ -614,9 +782,18 @@ pub fn render_preview(
     rates: Rates,
     budget: Arc<Budget>,
 ) -> Result<()> {
+    render_preview_at(path, snapshot, rates, budget, 96)
+}
+pub fn render_preview_at(
+    path: &std::path::Path,
+    snapshot: Arc<Mutex<Vec<Status>>>,
+    rates: Rates,
+    budget: Arc<Budget>,
+    dpi: u32,
+) -> Result<()> {
     use std::io::Write;
-    let width = 560;
-    let height = 244 + snapshot.lock().unwrap().len().min(12) as i32 * 76;
+    let width = (560 * dpi / 96) as i32;
+    let height = ((244 + snapshot.lock().unwrap().len().min(12) as u32 * 120) * dpi / 96) as i32;
     let mut info: BITMAPINFO = unsafe { zeroed() };
     info.bmiHeader = BITMAPINFOHEADER {
         biSize: size_of::<BITMAPINFOHEADER>() as u32,
@@ -660,7 +837,7 @@ pub fn render_preview(
                     right: width,
                     bottom: height,
                 },
-                96,
+                dpi,
             );
             GdiFlush()
         };

@@ -2,17 +2,19 @@
 //! Windows owns the SMB sockets, so this is not the native TCP LEDBAT algorithm.
 use crate::{
     config::Config,
+    copy::SharedStore,
     log::Log,
     network::{Path, Probe},
     rate::Traffic,
 };
+use serde::{Deserialize, Serialize};
 use std::{
     sync::{
         Arc, Condvar, Mutex,
         atomic::{AtomicU8, AtomicU64, Ordering},
     },
     thread::{self, JoinHandle},
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 pub const MIB: f64 = 1048576.0;
 pub const WRITE_CHUNK: usize = 512 * 1024;
@@ -45,7 +47,7 @@ impl State {
 }
 pub struct Budget {
     origin: Instant,
-    ceiling: u64,
+    fixed_ceiling: Option<u64>,
     fallback: u64,
     rate: AtomicU64,
     checked: AtomicU64,
@@ -54,14 +56,14 @@ pub struct Budget {
 }
 impl Budget {
     pub fn new(config: &Config, adaptive: bool) -> Self {
-        let ceiling = (config.settings.max_megabytes_per_second * MIB) as u64;
-        let fallback =
-            ((config.settings.adaptive_start_megabytes_per_second * MIB) as u64).min(ceiling);
+        let fixed_ceiling =
+            (!adaptive).then_some((config.settings.max_megabytes_per_second * MIB) as u64);
+        let fallback = (config.settings.adaptive_start_megabytes_per_second * MIB) as u64;
         Self {
             origin: Instant::now(),
-            ceiling,
+            fixed_ceiling,
             fallback,
-            rate: AtomicU64::new(if adaptive { fallback } else { ceiling }),
+            rate: AtomicU64::new(fixed_ceiling.unwrap_or(fallback)),
             checked: AtomicU64::new(0),
             state: AtomicU8::new(if adaptive {
                 State::Warming
@@ -76,7 +78,7 @@ impl Budget {
     }
     fn rate_at(&self, seconds: u64) -> u64 {
         let checked = self.checked.load(Ordering::Acquire);
-        let current = self.rate.load(Ordering::Relaxed).min(self.ceiling);
+        let current = self.rate.load(Ordering::Relaxed);
         if self.adaptive && seconds.saturating_sub(checked) >= STALE_SECONDS {
             current.min(self.fallback)
         } else {
@@ -103,12 +105,49 @@ impl Budget {
         }
     }
     fn publish(&self, rate: f64, state: State) {
-        self.rate
-            .store((rate as u64).max(1).min(self.ceiling), Ordering::Relaxed);
+        let rate = if rate.is_finite() && rate > 0.0 {
+            rate as u64
+        } else {
+            self.fallback
+        };
+        self.rate.store(
+            rate.max(1).min(self.fixed_ceiling.unwrap_or(u64::MAX)),
+            Ordering::Relaxed,
+        );
         self.state.store(state as u8, Ordering::Relaxed);
         self.checked
             .store(self.origin.elapsed().as_secs(), Ordering::Release);
     }
+}
+
+const HISTORY_SECONDS: u64 = 7 * 86400;
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct NetworkHistory {
+    pub observed_at: u64,
+    pub baseline_ms: Vec<f64>,
+    pub comfortable_bps: f64,
+    pub healthy: bool,
+}
+impl NetworkHistory {
+    pub fn valid(&self, now: u64) -> bool {
+        self.observed_at <= now
+            && now - self.observed_at <= HISTORY_SECONDS
+            && !self.baseline_ms.is_empty()
+            && self.baseline_ms.len() <= 4
+            && self
+                .baseline_ms
+                .iter()
+                .all(|v| v.is_finite() && (0.0..=60_000.0).contains(v))
+            && self.comfortable_bps.is_finite()
+            && self.comfortable_bps > 0.0
+            && self.comfortable_bps <= u64::MAX as f64
+    }
+}
+fn wall_seconds() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
 }
 
 pub struct Pacer {
@@ -148,7 +187,6 @@ impl Pacer {
 
 /// Pure policy, separated from Windows I/O so congestion/recovery can be simulated.
 pub struct Controller {
-    ceiling: f64,
     start: f64,
     minimum: f64,
     target: f64,
@@ -165,13 +203,13 @@ pub struct Controller {
     demand_bytes: u64,
     demand_rate: f64,
     idle_since: f64,
+    remembered: Option<NetworkHistory>,
+    restore_goal: Option<f64>,
 }
 impl Controller {
     pub fn new(config: &Config, now: f64, bytes: u64) -> Self {
-        let ceiling = config.settings.max_megabytes_per_second * MIB;
-        let start = (config.settings.adaptive_start_megabytes_per_second * MIB).min(ceiling);
+        let start = config.settings.adaptive_start_megabytes_per_second * MIB;
         Self {
-            ceiling,
             start,
             minimum: (config.settings.adaptive_min_megabytes_per_second * MIB).min(start),
             target: config.settings.adaptive_latency_milliseconds,
@@ -188,6 +226,8 @@ impl Controller {
             demand_bytes: bytes,
             demand_rate: 0.0,
             idle_since: now,
+            remembered: None,
+            restore_goal: None,
         }
     }
     pub fn sample(&mut self, now: f64, bytes: u64, samples: &[Option<f64>]) {
@@ -215,6 +255,8 @@ impl Controller {
             self.healthy_since = now;
             self.next_growth = now + 60.0;
             self.bad = 0;
+            self.restore_goal = None;
+            self.remembered = None;
             return;
         }
         if self.baseline.len() != samples.len() {
@@ -227,6 +269,21 @@ impl Controller {
             excess = excess.max(measured.unwrap() - *base);
         }
         self.warm_samples += 1;
+        if self.warm_samples == 10 {
+            if let Some(history) = self.remembered.take() {
+                // A shifted base path or mismatched target set invalidates the
+                // speed hint. Fresh low-rate observations remain authoritative.
+                if history.baseline_ms.len() != self.baseline.len()
+                    || history
+                        .baseline_ms
+                        .iter()
+                        .zip(&self.baseline)
+                        .any(|(old, new)| (old - new).abs() > self.target * 0.5)
+                {
+                    self.restore_goal = None;
+                }
+            }
+        }
         if excess >= self.target * 4.0 || (excess >= self.target && self.bad >= 1) {
             let factor = if excess >= self.target * 4.0 {
                 0.5
@@ -238,6 +295,7 @@ impl Controller {
             self.bad = 0;
             self.healthy_since = now;
             self.next_growth = now + 60.0;
+            self.restore_goal = None;
             return;
         }
         self.bad = if excess >= self.target {
@@ -246,6 +304,7 @@ impl Controller {
             0
         };
         if excess > self.target * 0.5 {
+            self.restore_goal = None;
             self.healthy_since = now;
             self.next_growth = self.next_growth.max(now + 30.0);
             self.state = State::BackingOff;
@@ -262,10 +321,19 @@ impl Controller {
         };
         if self.warm_samples >= 10 && now - self.healthy_since >= 30.0 && now >= self.next_growth {
             if self.demand_rate >= self.rate * 0.7 && now - self.idle_since < 5.0 {
-                let step = (self.rate * 0.05).clamp(0.125 * MIB, 0.5 * MIB);
-                self.rate = (self.rate + step).min(self.ceiling);
+                let restoring = self.restore_goal.is_some_and(|goal| self.rate < goal);
+                let step =
+                    (self.rate * if restoring { 0.1 } else { 0.05 }).clamp(0.125 * MIB, 0.5 * MIB);
+                let next = self.rate + step;
+                self.rate = if restoring {
+                    next.min(self.restore_goal.unwrap())
+                } else {
+                    next
+                };
+                self.next_growth = now + if restoring { 5.0 } else { 15.0 };
+            } else {
+                self.next_growth = now + 15.0;
             }
-            self.next_growth = now + 15.0;
         }
     }
     pub fn reset(&mut self, now: f64, bytes: u64) {
@@ -282,6 +350,59 @@ impl Controller {
         self.demand_rate = 0.0;
         self.last_bytes = bytes;
         self.idle_since = now;
+        self.remembered = None;
+        self.restore_goal = None;
+    }
+    pub fn remember(&mut self, history: NetworkHistory, wall: u64) {
+        if !history.valid(wall) {
+            return;
+        }
+        let age = wall - history.observed_at;
+        if history.healthy && age <= 3 * 86400 {
+            let fraction = if age <= 86400 { 0.5 } else { 0.25 };
+            self.restore_goal = (history.comfortable_bps * fraction > self.start)
+                .then_some(history.comfortable_bps * fraction);
+        }
+        if self.warm_samples >= 10 {
+            if history.baseline_ms.len() != self.baseline.len()
+                || history
+                    .baseline_ms
+                    .iter()
+                    .zip(&self.baseline)
+                    .any(|(old, new)| (old - new).abs() > self.target * 0.5)
+            {
+                self.restore_goal = None;
+            }
+        } else {
+            self.remembered = Some(history);
+        }
+    }
+    pub fn history(&self, now: f64, wall: u64) -> Option<NetworkHistory> {
+        if self.baseline.is_empty() || self.warm_samples < 10 {
+            return None;
+        }
+        let healthy = self.state == State::Healthy
+            && now - self.healthy_since >= 30.0
+            && now - self.idle_since < 5.0
+            && self.demand_rate >= self.rate * 0.7;
+        // Do not replace useful history with a quiet/partially warmed sample.
+        // Loss of confidence still invalidates the old speed hint promptly.
+        if !healthy && matches!(self.state, State::Warming | State::Healthy) {
+            return None;
+        }
+        if healthy && self.restore_goal.is_some_and(|goal| self.rate < goal) {
+            return None;
+        }
+        Some(NetworkHistory {
+            observed_at: wall,
+            baseline_ms: self.baseline.clone(),
+            comfortable_bps: if healthy {
+                self.rate.min(self.demand_rate).max(self.minimum)
+            } else {
+                self.rate
+            },
+            healthy,
+        })
     }
 }
 
@@ -295,6 +416,7 @@ impl Monitor {
         traffic: Arc<Traffic>,
         budget: Arc<Budget>,
         log: Arc<Log>,
+        store: SharedStore,
     ) -> std::io::Result<Self> {
         let stop = Arc::new((Mutex::new(false), Condvar::new()));
         let stopped = stop.clone();
@@ -308,6 +430,9 @@ impl Monitor {
                 let mut path: Option<Path> = None;
                 let mut refresh_at = Instant::now();
                 let mut summary_at = Instant::now();
+                let mut save_at = Instant::now();
+                let mut saved_healthy = false;
+                let mut history_pending = None;
                 while !*stopped.0.lock().unwrap() {
                     let cycle = Instant::now();
                     if cycle >= refresh_at {
@@ -318,11 +443,31 @@ impl Monitor {
                         // automatically clamps writes if this thread stops sampling.
                         let fresh = probe.as_mut().map(|p| p.path(&config));
                         if fresh != path {
+                            if let Some(key) = path.as_ref().and_then(|p| p.profile_key.as_deref()) {
+                                if let Some(history) = controller.history(start.elapsed().as_secs_f64(), wall_seconds()) {
+                                    if let Ok(mut db) = store.try_lock() { let _ = db.save_network_history(key, &history); }
+                                }
+                            }
                             controller.reset(start.elapsed().as_secs_f64(), traffic.totals().bytes);
+                            history_pending = fresh.as_ref().and_then(|p| p.profile_key.clone());
                             budget.publish(controller.rate, controller.state);
                             path = fresh;
+                            save_at = Instant::now();
+                            saved_healthy = false;
                         }
                         refresh_at = Instant::now() + Duration::from_secs(15);
+                    }
+                    if let Some(key) = history_pending.as_deref() {
+                        if let Ok(db) = store.try_lock() {
+                            if let Ok(Some(history)) = db.load_network_history(key) {
+                                if history.valid(wall_seconds()) {
+                                        saved_healthy = history.healthy;
+                                    log.write("INFO", "BANDWIDTH found saved network history; validating at low rate");
+                                    controller.remember(history, wall_seconds());
+                                }
+                            }
+                            history_pending = None;
+                        }
                     }
                     let samples = match (probe.as_mut(), path.as_ref()) {
                         (Some(probe), Some(path)) if path.complete => path
@@ -338,14 +483,42 @@ impl Monitor {
                         &samples,
                     );
                     budget.publish(controller.rate, controller.state);
+                    // Even if probes fail before a fresh baseline exists,
+                    // invalidate a previously trusted speed hint in storage.
+                    if saved_healthy && controller.state == State::Fallback && controller.baseline.is_empty() {
+                        if let Some(key) = path.as_ref().and_then(|p| p.profile_key.as_deref()) {
+                            if let Ok(mut db) = store.try_lock() {
+                                if let Ok(Some(mut history)) = db.load_network_history(key) {
+                                    history.healthy = false;
+                                    history.observed_at = wall_seconds();
+                                    history.comfortable_bps = history.comfortable_bps.min(controller.rate);
+                                    if db.save_network_history(key, &history).is_ok() {
+                                        saved_healthy = false;
+                                        save_at = Instant::now()+Duration::from_secs(60);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if let Some(key) = path.as_ref().and_then(|p| p.profile_key.as_deref()) {
+                        if let Some(history) = controller.history(start.elapsed().as_secs_f64(), wall_seconds()) {
+                            if Instant::now() >= save_at || (saved_healthy && !history.healthy) {
+                                if let Ok(mut db) = store.try_lock() {
+                                    match db.save_network_history(key, &history) {
+                                        Ok(()) => { saved_healthy = history.healthy; save_at = Instant::now() + Duration::from_secs(60); }
+                                        Err(e) => { log.write("WARN", &format!("Network history deferred: {e}")); save_at = Instant::now() + Duration::from_secs(60); }
+                                    }
+                                }
+                            }
+                        }
+                    }
                     if Instant::now() >= summary_at {
                         log.write(
                             "INFO",
                             &format!(
-                                "BANDWIDTH {} cap={:.3} MiB/s ceiling={:.1} MiB/s probes={:?}",
+                                "BANDWIDTH {} pacing={:.3} MiB/s uncapped probes={:?}",
                                 controller.state.text(),
                                 budget.rate() as f64 / MIB,
-                                config.settings.max_megabytes_per_second,
                                 samples
                             ),
                         );
@@ -368,7 +541,7 @@ impl Drop for Monitor {
         self.stop.1.notify_all();
         if let Some(thread) = self.thread.take() {
             // A blocked OS DNS resolver must not delay durable worker shutdown.
-            // It owns no file/database handles; its stop flag remains alive.
+            // No database lock is held over network calls; the stop flag lives on.
             if thread.is_finished() {
                 let _ = thread.join();
             }
@@ -395,7 +568,7 @@ mod tests {
         }
     }
     #[test]
-    fn healthy_load_grows_slowly_and_never_exceeds_ceiling() {
+    fn healthy_load_is_uncapped_and_recovery_stays_cautious() {
         let mut c = Controller::new(&config(), 0.0, 0);
         let mut bytes = 0;
         feed(&mut c, 1, 29, &mut bytes, Some(10.0));
@@ -405,7 +578,16 @@ mod tests {
         feed(&mut c, 31, 44, &mut bytes, Some(10.0));
         assert_eq!(c.rate, 0.625 * MIB);
         feed(&mut c, 45, 1200, &mut bytes, Some(10.0));
-        assert_eq!(c.rate, 10.0 * MIB);
+        assert!(
+            c.rate > 20.0 * MIB,
+            "Adaptive mode still has a hidden fixed ceiling"
+        );
+        let budget = Budget::new(&config(), true);
+        budget.publish(80.0 * MIB, State::Healthy);
+        assert_eq!(budget.rate(), (80.0 * MIB) as u64);
+        let fixed = Budget::new(&config(), false);
+        fixed.publish(80.0 * MIB, State::Healthy);
+        assert_eq!(fixed.rate(), (10.0 * MIB) as u64);
         let before = c.rate;
         feed(&mut c, 1201, 1201, &mut bytes, Some(60.0));
         assert_eq!(c.rate, before / 2.0);
@@ -486,6 +668,144 @@ mod tests {
         assert!(p.delay(later, rate / 8, smaller).is_some());
         assert!(
             p.delay(later + Duration::from_millis(500), rate / 8, smaller)
+                .is_none()
+        );
+    }
+    #[test]
+    fn cached_network_history_accelerates_only_after_fresh_validation() {
+        let wall = 1_000_000;
+        let history = NetworkHistory {
+            observed_at: wall - 60,
+            baseline_ms: vec![10.0],
+            comfortable_bps: 20.0 * MIB,
+            healthy: true,
+        };
+        let mut fresh = Controller::new(&config(), 0.0, 0);
+        let mut restored = Controller::new(&config(), 0.0, 0);
+        restored.remember(history.clone(), wall);
+        let (mut a, mut b) = (0, 0);
+        feed(&mut restored, 1, 29, &mut b, Some(10.0));
+        assert_eq!(restored.rate, 0.5 * MIB, "Cache caused an immediate burst");
+        feed(&mut restored, 30, 180, &mut b, Some(10.0));
+        feed(&mut fresh, 1, 180, &mut a, Some(10.0));
+        assert!(restored.rate > fresh.rate && restored.rate <= 10.0 * MIB);
+        let mut changed = Controller::new(&config(), 0.0, 0);
+        changed.remember(history.clone(), wall);
+        let mut bytes = 0;
+        feed(&mut changed, 1, 180, &mut bytes, Some(40.0));
+        assert_eq!(
+            changed.rate, fresh.rate,
+            "Changed base latency reused an old speed hint"
+        );
+        let mut stale = Controller::new(&config(), 0.0, 0);
+        stale.remember(history.clone(), wall + 8 * 86400);
+        assert!(stale.restore_goal.is_none());
+        let mut degraded = Controller::new(&config(), 0.0, 0);
+        degraded.remember(
+            NetworkHistory {
+                healthy: false,
+                ..history.clone()
+            },
+            wall,
+        );
+        assert!(degraded.restore_goal.is_none());
+        let mut invalid = history;
+        invalid.comfortable_bps = f64::NAN;
+        assert!(!invalid.valid(wall));
+        invalid.comfortable_bps = MIB;
+        invalid.observed_at = wall + 60;
+        assert!(!invalid.valid(wall));
+    }
+    #[test]
+    fn uncapped_feedback_yields_to_a_slowdown_and_later_recovers() {
+        let mut c = Controller::new(&config(), 0.0, 0);
+        let mut bytes = 0u64;
+        let mut queue = 0.0f64;
+        let mut fastest = 0.0f64;
+        for second in 1..=3000 {
+            // A finite 24 MiB/s path acquires 18 MiB/s of foreground demand.
+            // Feed observed completions, not the requested pacing allowance.
+            let other = if (1700..2000).contains(&second) {
+                18.0 * MIB
+            } else {
+                0.0
+            };
+            let available = 24.0 * MIB - other;
+            let completed = c.rate.min(available);
+            bytes += completed as u64;
+            queue = (queue + (c.rate - available)).clamp(0.0, 24.0 * MIB);
+            let rtt = 10.0 + 1000.0 * queue / (24.0 * MIB);
+            c.sample(
+                second as f64,
+                bytes,
+                &[if rtt <= 200.0 { Some(rtt) } else { None }],
+            );
+            if second < 1700 {
+                fastest = fastest.max(c.rate);
+            }
+            if second == 1705 {
+                assert!(c.rate < available, "Slowdown did not trigger rapid backoff");
+            }
+        }
+        assert!(
+            fastest > 20.0 * MIB,
+            "Still stopped at the old 10 MiB/s ceiling"
+        );
+        assert!(
+            c.rate > 10.0 * MIB,
+            "Failed to recover after foreground traffic ended"
+        );
+    }
+    #[test]
+    fn network_history_survives_reopen_and_stays_bounded() {
+        use crate::{selftest::Fixture, store::Store};
+        let fixture = Fixture::new("network-history", |_| {}).unwrap();
+        let value = NetworkHistory {
+            observed_at: 1000,
+            baseline_ms: vec![4.0],
+            comfortable_bps: 20.0 * MIB,
+            healthy: true,
+        };
+        {
+            let mut store = fixture.store.lock().unwrap();
+            for index in 0..40u32 {
+                store
+                    .save_network_history(
+                        &format!("{index:064x}"),
+                        &NetworkHistory {
+                            observed_at: 1000 + index as u64,
+                            ..value.clone()
+                        },
+                    )
+                    .unwrap();
+            }
+            let count: i64 = store
+                .conn
+                .query_row("SELECT COUNT(*) FROM network_history", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(count, 32);
+            assert!(
+                store
+                    .load_network_history(&format!("{:064x}", 0))
+                    .unwrap()
+                    .is_none()
+            );
+        }
+        let reopened = Store::open(
+            &fixture.config.settings.state_file,
+            &fixture.config.settings,
+        )
+        .unwrap();
+        let loaded = reopened
+            .load_network_history(&format!("{:064x}", 39))
+            .unwrap()
+            .unwrap();
+        assert_eq!(loaded.comfortable_bps, value.comfortable_bps);
+        assert!(loaded.healthy);
+        assert!(
+            reopened
+                .load_network_history(&format!("{:064x}", 99))
+                .unwrap()
                 .is_none()
         );
     }

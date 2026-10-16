@@ -687,18 +687,34 @@ fn paths() -> Result<()> {
     Ok(())
 }
 fn tray() -> Result<()> {
-    let snapshot = Arc::new(Mutex::new(vec![Status {
-        local_root: "C:\\".into(),
-        remote_root: "\\\\example\\backup\\C".into(),
-        baseline_state: "running".into(),
-        pending: 100,
-        copied_files: 42,
-        copied_bytes: 1048576,
-        ..Status::default()
-    }]));
+    let snapshot = Arc::new(Mutex::new(vec![
+        Status {
+            local_root: "C:\\".into(),
+            remote_root: "\\\\example\\backup\\C".into(),
+            baseline_state: "running".into(),
+            pending: 96825,
+            copied_files: 158313,
+            copied_bytes: 159 * 1073741824,
+            failed: 26,
+            skipped_locked: 586,
+            journal_gap: true,
+            ..Status::default()
+        },
+        Status {
+            local_root: "D:\\".into(),
+            remote_root: "\\\\example\\backup\\D\\".into(),
+            baseline_state: "repair".into(),
+            pending: 56630,
+            copied_files: 57710,
+            copied_bytes: 3543348019,
+            failed: 6,
+            journal_gap: true,
+            ..Status::default()
+        },
+    ]));
     let f = Fixture::new("tray", |_| {})?;
     let traffic = Arc::new(crate::rate::Traffic::default());
-    let budget = Arc::new(crate::bandwidth::Budget::new(&f.config, false));
+    let budget = Arc::new(crate::bandwidth::Budget::new(&f.config, true));
     let rates = crate::rate::Rates {
         current: crate::rate::Rate {
             bytes: 10.25 * 1048576.0,
@@ -719,6 +735,13 @@ fn tray() -> Result<()> {
         snapshot.clone(),
         rates,
         budget.clone(),
+    )?;
+    crate::tray::render_preview_at(
+        &f.root.join("panel-preview-150.bmp"),
+        snapshot.clone(),
+        rates,
+        budget.clone(),
+        144,
     )?;
     let tray = crate::tray::Tray::start(snapshot, traffic, budget)?;
     drop(tray);

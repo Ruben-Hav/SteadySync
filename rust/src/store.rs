@@ -1,4 +1,5 @@
 use crate::{
+    bandwidth::NetworkHistory,
     config::{Mapping, Settings},
     model::*,
 };
@@ -106,6 +107,7 @@ impl Store {
     fn initialize(&mut self) -> Result<()> {
         self.transaction(|s| {
             s.conn.execute_batch(include_str!("sql/schema.sql"))?;
+            s.conn.execute_batch("CREATE TABLE IF NOT EXISTS network_history (profile_key TEXT PRIMARY KEY, observation TEXT NOT NULL, observed_at INTEGER NOT NULL);")?;
             for (name,kind) in [("next_source_usn","INTEGER"),("debounce_started_utc","TEXT"),("change_failures","INTEGER NOT NULL DEFAULT 0"),("change_not_before_utc","TEXT"),("copy_lane","INTEGER NOT NULL DEFAULT 0")] {
                 let found=s.conn.prepare("PRAGMA table_info(jobs)")?.query_map([],|row|row.get::<_,String>(1))?.collect::<rusqlite::Result<Vec<_>>>()?.iter().any(|n|n==name);
                 if !found{s.conn.execute_batch(&format!("ALTER TABLE jobs ADD COLUMN {name} {kind};"))?;}
@@ -473,6 +475,30 @@ impl Store {
                 })
             })?
             .collect::<rusqlite::Result<_>>()?)
+    }
+    pub fn load_network_history(&self, key: &str) -> Result<Option<NetworkHistory>> {
+        let text: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT observation FROM network_history WHERE profile_key=?",
+                [key],
+                |r| r.get(0),
+            )
+            .optional()?;
+        Ok(text.and_then(|text| serde_json::from_str(&text).ok()))
+    }
+    pub fn save_network_history(&mut self, key: &str, value: &NetworkHistory) -> Result<()> {
+        ensure!(
+            key.len() == 64 && key.bytes().all(|c| c.is_ascii_hexdigit()),
+            "Invalid network profile key"
+        );
+        ensure!(value.valid(value.observed_at), "Invalid network history");
+        let observation = serde_json::to_string(value)?;
+        self.transaction(|s| {
+            s.conn.execute("INSERT INTO network_history(profile_key,observation,observed_at) VALUES(?1,?2,?3) ON CONFLICT(profile_key) DO UPDATE SET observation=excluded.observation,observed_at=excluded.observed_at", params![key, observation, value.observed_at])?;
+            s.conn.execute("DELETE FROM network_history WHERE profile_key IN (SELECT profile_key FROM network_history ORDER BY observed_at DESC,profile_key DESC LIMIT -1 OFFSET 32)", [])?;
+            Ok(())
+        })
     }
     pub fn find_job(&self, key: &str) -> Result<serde_json::Value> {
         let mut stmt=self.conn.prepare("SELECT id,volume_id,source_key,source_usn,state,priority,attempts,relative_path,next_attempt_utc,last_error FROM jobs WHERE source_key LIKE ? ORDER BY id DESC LIMIT 1")?;

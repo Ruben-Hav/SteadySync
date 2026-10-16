@@ -1,4 +1,4 @@
-# SteadySync 2.2.0
+# SteadySync 2.2.1
 
 SteadySync is a Windows-only, restart-safe, eventually consistent backup engine for copying entire NTFS volumes to a NAS.
 
@@ -10,14 +10,36 @@ attempt. It does not require the entire drive to be consistent at one instant.
 
 The baseline inventory is read incrementally from the NTFS Master File Table. Its cursor, the USN change-journal position, pending jobs, retries, and partial-copy offsets are committed to a small SQLite database. A baseline can therefore span any number of boots without starting over.
 
-## Build
+## Rust build
+
+The native Rust implementation is in [`rust/`](rust/README.md). Build and stage
+it with `./rust/build.ps1 -Test -InteractiveTests`; its measured validation notes
+are in [`rust/VALIDATION.md`](rust/VALIDATION.md). The C# implementation below is
+retained as the reference. Neither build command changes the installed startup task.
+
+```powershell
+.\rust\build.ps1 -Test -InteractiveTests
+.\artifacts\releases\2.2.1-rust\steadysync-rust.exe --config .\config.toml --check-config
+```
+
+See the Rust README for elevated live-run and background commands. The staged
+Rust executable is `artifacts/releases/2.2.1-rust/steadysync-rust.exe`. The measured
+small-file changes and their trade-offs are in
+[`rust/SMALL-FILE-REPORT.md`](rust/SMALL-FILE-REPORT.md).
+
+On this PC, the Rust build replaced the installed C# executable on 16 October
+2026. The existing elevated logon task now launches it in the background with
+the preserved configuration and state. See the validation report for deployment
+evidence and the rollback snapshot location; a Windows reboot was not performed.
+
+## C# reference build
 
 ```powershell
 dotnet restore .\src\SteadySync\SteadySync.csproj
 dotnet publish .\src\SteadySync\SteadySync.csproj -c Release -r win-x64 --self-contained true -o .\artifacts\release
 ```
 
-Native AOT is also supported. On Windows it requires the Visual Studio C++ build
+The C# reference supports Native AOT. On Windows it requires the Visual Studio C++ build
 tools and Windows SDK at build time. The measured recommendation for the current
 rate limits is Native AOT with the Windows thread pool:
 
@@ -28,7 +50,7 @@ dotnet publish .\src\SteadySync\SteadySync.csproj -c Release -r win-x64 -p:Publi
 Distribute `SteadySync.exe` and `e_sqlite3.dll` together in an AOT deployment. Its
 PDB is optional diagnostic data. The JIT build remains available for comparison.
 
-## Run
+## C# reference run
 
 For a fresh checkout, copy `config.example.toml` to `config.toml` and edit the
 destination share before running. Your local `config.toml` is ignored by Git.
@@ -188,12 +210,13 @@ are in `benchmarks/results/`. See `benchmarks/README.md` for reproduction comman
 
 ## Repository layout
 
-- `src/SteadySync/`: application source and dependency lock file.
+- `rust/`: native Rust implementation, dependency lock file, build and validation tooling.
+- `src/SteadySync/`: C# reference source and dependency lock file.
 - `assets/`: editable tray icon.
 - `benchmarks/`: benchmark tooling, original baseline source, and `REPORT.md`.
 - `artifacts/`: ignored local releases, deployment backups, and legacy state.
 
-The retained 2.2.0 builds are in `artifacts/releases/2.2.0-aot/` and
+The Rust package is in `artifacts/releases/2.2.1-rust/`. The retained C# 2.2.0 builds are in `artifacts/releases/2.2.0-aot/` and
 `artifacts/releases/2.2.0-jit/`. The previous 2.1.1 release is in
 `artifacts/releases/2.1.1/`. Local logs and 1.x checkpoints are archived under
 `artifacts/legacy/runtime/`; the installed runtime keeps its separate state.

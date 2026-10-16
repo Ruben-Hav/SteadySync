@@ -20,6 +20,8 @@ internal sealed class BenchmarkResult
     public double PrivateMiB { get; set; }
     public double ActiveWorkingMiB { get; set; }
     public double ActivePrivateMiB { get; set; }
+    public double ActivePrivateWorkingMiB { get; set; }
+    public string? DatasetSha256 { get; set; }
     public ulong ReadBytes { get; set; }
     public ulong WriteBytes { get; set; }
     public ulong WriteOperations { get; set; }
@@ -68,6 +70,7 @@ internal static class BenchmarkRunner
                 case "copy-capped": await CopiesAsync(1024, 16 * 1024, true, 0); break;
                 case "copy-large": await CopiesAsync(8, 8 * 1024 * 1024, true, 0); break;
                 case "copy-steady": await CopiesAsync(8192, 16 * 1024, true, 0); break;
+                case "copy-steady-tray": await CopiesAsync(8192, 16 * 1024, true, 0); break;
                 case "cooldown": Cooldown(); break;
                 case "tray": await TrayAsync(); break;
                 default: throw new ArgumentException("Unknown case: " + _case);
@@ -167,7 +170,7 @@ internal static class BenchmarkRunner
             _allocated = GC.GetTotalAllocatedBytes(true); GetProcessIoCounters(_process.Handle, out _io);
             _watch = Stopwatch.StartNew();
             _completed = completed;
-            if (_case == "copy-steady")
+            if (_case.StartsWith("copy-steady", StringComparison.Ordinal))
                 _steadyTimer = new Timer(_ =>
                 {
                     _steadyJobs = _completed?.Invoke() ?? 0;
@@ -190,6 +193,10 @@ internal static class BenchmarkRunner
             _steadyTimer?.Dispose();
             _result.ActiveWorkingMiB = _process.WorkingSet64 / 1048576d;
             _result.ActivePrivateMiB = _process.PrivateMemorySize64 / 1048576d;
+            var memory = new ProcessMemoryCountersEx2 { Size = (uint)Marshal.SizeOf<ProcessMemoryCountersEx2>() };
+            if (!GetProcessMemoryInfo(_process.Handle, ref memory, memory.Size))
+                throw new System.ComponentModel.Win32Exception(Marshal.GetLastWin32Error());
+            _result.ActivePrivateWorkingMiB = (ulong)memory.PrivateWorkingSet / 1048576d;
             _result.AllocatedBytes = GC.GetTotalAllocatedBytes(true) - _allocated;
             _result.ReadBytes = end.ReadBytes - _io.ReadBytes;
             _result.WriteBytes = end.WriteBytes - _io.WriteBytes;
@@ -288,6 +295,7 @@ internal static class BenchmarkRunner
     {
         var config = Config(_root, capped); using var store = new StateStore(config.StateFile, config: config); store.Initialize();
         var volume = Volume(store, _root); var bytes = new byte[size]; new Random(42).NextBytes(bytes);
+        _result.DatasetSha256 = Convert.ToHexString(SHA256.HashData(bytes));
         for (var i = 0; i < count; i++)
         {
             var relative = Path.Combine("d" + i % 32, "f" + i); var path = Path.Combine(volume.LocalRoot, relative);
@@ -298,6 +306,12 @@ internal static class BenchmarkRunner
         Checkpoint(config.StateFile);
         using var log = new Log(config.LogFile); using var processor = new CopyProcessor(config, store, log);
         var source = new LocalSource(latency);
+#if UPDATED
+        using var tray = _case.EndsWith("-tray", StringComparison.Ordinal) ? new TrayStatusIcon(store.GetStatus, log) : null;
+#else
+        using var tray = _case.EndsWith("-tray", StringComparison.Ordinal) ? new TrayStatusIcon(config.StateFile, log) : null;
+#endif
+        tray?.Start();
         using (new Measurement(() => store.GetStatus().Single().CopiedFiles))
             await DrainAsync(config, store, processor, volume, source, count);
         var expected = SHA256.HashData(bytes);
@@ -409,6 +423,17 @@ internal static class BenchmarkRunner
     {
         public ulong ReadOperations, WriteOperations, OtherOperations, ReadBytes, WriteBytes, OtherBytes;
     }
+    [StructLayout(LayoutKind.Sequential)]
+    private struct ProcessMemoryCountersEx2
+    {
+        public uint Size, PageFaultCount;
+        public nuint PeakWorkingSet, WorkingSet, PeakPagedPool, PagedPool, PeakNonpagedPool, NonpagedPool;
+        public nuint PagefileUsage, PeakPagefileUsage, PrivateUsage, PrivateWorkingSet;
+        public ulong SharedCommitUsage;
+    }
+    [DllImport("psapi.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool GetProcessMemoryInfo(IntPtr process, ref ProcessMemoryCountersEx2 counters, uint size);
     [DllImport("kernel32.dll", SetLastError = true)]
     [return: MarshalAs(UnmanagedType.Bool)]
     private static extern bool GetProcessIoCounters(IntPtr process, out IoCounters counters);

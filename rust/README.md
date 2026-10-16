@@ -1,0 +1,185 @@
+# SteadySync Rust
+
+Native Windows implementation of the SteadySync 2.2 engine, focused on bounded
+memory use. The original C# implementation remains in `../src/SteadySync/` as
+the reference. This port does not install itself or change the startup task.
+
+## Build and validate
+
+Requires Windows x64, Rust 1.85 or later with the MSVC toolchain, and Visual
+Studio's Desktop development with C++ tools / Windows SDK. SQLite is compiled
+into the executable; no .NET installation or separate SQLite DLL is needed.
+Dependency versions are recorded in `Cargo.lock`.
+The current MSVC build also imports `VCRUNTIME140.dll`; a target PC needs the
+Microsoft Visual C++ x64 runtime, which is already present on this development PC.
+
+From the repository root:
+
+```powershell
+.\rust\build.ps1 -Test -InteractiveTests
+```
+
+The current package is staged in `artifacts/releases/2.2.1-rust/`. Unit tests can run
+without administrator rights. The interactive tests briefly create a native
+tray icon and require Explorer in the current desktop session.
+
+Equivalent Cargo commands:
+
+```powershell
+cargo fmt --manifest-path rust/Cargo.toml --check
+cargo clippy --manifest-path rust/Cargo.toml --all-targets -- -D warnings
+cargo test --manifest-path rust/Cargo.toml -- --test-threads=1
+cargo build --manifest-path rust/Cargo.toml --release --locked
+.\rust\target\release\steadysync-rust.exe --self-test
+```
+
+`--self-test` covers schema upgrades, preserved checkpoints, queue counters and
+rollback, fair baseline dispatch, journal filtering/coalescing, source-version
+handoff, persistent cooldowns, one/two workers, changing/locked/missing sources,
+destination failures, cancellation, Unicode/long paths, and the native tray.
+It never loads production configuration, writes to production state, or uses a
+NAS destination. Unique local fixtures are removed after success. Set
+`STEADYSYNC_KEEP_TEST_DATA=1` to keep them for inspection. The optional
+`STEADYSYNC_TEST_ROOT` must be on a local drive beneath a `CrossDevice` directory;
+otherwise tests default to `%TEMP%/SteadySync/CrossDevice`.
+
+## Run
+
+Use `config.example.toml` as a template or pass the existing TOML configuration.
+The same settings and per-volume SQLite state layout are supported. Opening an
+older 2.x state database upgrades missing columns transactionally and recovers
+unfinished claims; it does not reset a valid baseline or durable file prefix.
+
+Check configuration without opening a database or destination:
+
+```powershell
+.\rust\target\release\steadysync-rust.exe --config .\config.toml --check-config
+```
+
+Before switching engines, stop the installed C# instance and retain a consistent
+backup of its SQLite database (including WAL state, or use SQLite's backup API).
+The Rust engine refuses a write run while `SteadySync.exe` is running and also
+holds an instance mutex. Do not start either engine while the other is syncing.
+Existing destination files are preserved until a checked replacement is ready.
+
+In an elevated PowerShell, probe NTFS access and start:
+
+```powershell
+.\rust\target\release\steadysync-rust.exe --probe C:\
+.\rust\target\release\steadysync-rust.exe --config .\config.toml
+```
+
+For background operation, use a separate hidden process:
+
+```powershell
+Start-Process -FilePath 'D:\SteadySync\rust\target\release\steadysync-rust.exe' -ArgumentList '--config "D:\SteadySync\config.toml" --background' -WindowStyle Hidden
+```
+
+`--minimized` is an alias. Foreground Ctrl+C requests a durable shutdown;
+background operation detaches its console and retains the native tray icon.
+`--once` performs one discovery cycle and at most one copy per configured volume.
+`--status` and `--find-job <pattern>` return read-only JSON diagnostics.
+`--open-id-probe <local-file>` checks Windows file-ID resolution without scanning
+a volume. Building the Rust package does not update the startup task. On this PC,
+the installed executable and elevated background logon task were switched to Rust
+on 16 October 2026; see `VALIDATION.md` for the verified deployment and rollback
+snapshot. Building again does not automatically update that installation.
+
+## Behavior and resource bounds
+
+- Incremental MFT baseline and USN journal discovery, including 64/128-bit file
+  identities and persistent repair after a journal gap. Malformed or unknown
+  record formats stop that batch without acknowledging its cursor.
+- Two persistent copy workers by default, configurable from one to eight, each
+  with one reusable 512 KiB buffer. Files larger than 1 MiB use at most two bulk
+  permits by default, and yield after a durable 32 MiB turn. Indexed ordinary/bulk
+  lanes let small jobs pass yielded files; waiting bulk jobs retain a dispatch share.
+  Each volume reuses a 256 KiB discovery buffer. Discovery continues during slow
+  copies. A bounded dispatcher claims up to 16 jobs and expires unused claims
+  after two seconds. Baseline work receives one of every eight claims when ready.
+- One SQLite connection behind a short-held mutex, FULL WAL durability, a default
+  2 MiB cache allowance, transactional queue counters, bounded completion batches,
+  conservative journal coalescing, debounce and escalating changed-copy cooldowns.
+- Durable prefixes are recorded only after flushing file data. A restart discards
+  any uncheckpointed tail. Source changes leave the previous complete backup in
+  place. Files and directory metadata use native Windows APIs.
+- A bounded destination-directory cache, per-destination serialization, and
+  shared byte/file rate limits across workers. State/log identities and configured
+  ignored directory names are excluded. Logs rotate at 10 MiB.
+- New temporary files avoid redundant initialization. Supported DOS attributes
+  and last-write time are combined through the open handle; unsupported servers
+  fall back to the previous metadata path. Read-only is applied after publication.
+- The native Win32 tray provides a dark DPI-aware read-only status panel, with no
+  webview or managed host. Reparse points are skipped and destination deletion
+  remains disabled. ACLs, alternate streams, exact hard-link topology, and a
+  bootable disk image are outside the backup format.
+
+Changing a destination with outstanding jobs or configuring overlapping source
+and destination trees is rejected rather than reusing an unsafe partial path.
+
+## Local memory and throughput benchmark
+
+```powershell
+$env:STEADYSYNC_TEST_ROOT = 'D:\SteadySync\artifacts\CrossDevice\rust-tests'
+.\rust\target\release\steadysync-rust.exe --benchmark
+.\rust\target\release\steadysync-rust.exe --benchmark --tray
+```
+
+The default workload copies and SHA-256 verifies 8,192 files of 16 KiB at
+10 MiB/s and 250 files/s with two workers. Files use the C# benchmark's seeded
+Random(42) payload and 32-directory layout. Generation and verification occur
+outside the timed copy interval. JSON includes active total/private working set,
+private commit, CPU, throughput and claim counts. Private working set corresponds
+to Task Manager's usual Memory column. `--tray` includes the native status UI.
+
+This is a local workload, not a full-drive/NAS acceptance test. See
+[VALIDATION.md](VALIDATION.md) for measured results and remaining validation scope.
+
+For the matched C# AOT comparison, build the reference harness and run:
+
+```powershell
+dotnet publish benchmarks/SteadySync.Benchmarks.csproj -c Release -p:BaseIntermediateOutputPath=obj/rust-comparison/ -p:OutputPath=bin/rust-comparison/ -p:PublishAot=true -p:UseWindowsThreadPool=true -o artifacts/reference-bench-aot
+.\rust\compare.ps1 -Repeats 3 -PauseInstalledTask -WithTray
+```
+
+`-PauseInstalledTask` temporarily stops the installed SteadySync task and restores
+it in `finally`. Omit the switch to leave it running, accepting the extra
+measurement noise. Results and source/binary hashes are retained in the ignored
+`benchmarks/results/rust-port-<timestamp>/` folder. The C# harness also records
+private working set so both languages use the same Task Manager memory metric.
+
+## Small-file settings and NAS comparison
+
+```toml
+# Optional [settings] keys. The installed worker count is chosen from NAS measurements.
+copy_workers = 2
+max_large_copy_workers = 2
+small_file_megabytes = 1
+copy_turn_megabytes = 32
+file_metadata_fast_path = true
+flush_small_files = true
+```
+
+`copy_turn_megabytes = 0` disables turns. Scheduling deferrals do not increment
+failure attempts. A newer journal version invalidates a saved prefix and retires
+the explicitly owned previous temporary file when processing resumes.
+
+`flush_small_files = false` is an experimental durability trade-off: recently
+completed small files may still be buffered and can be lost or damaged on a
+power failure. There is no promised loss window. Large-file checkpoints still
+flush explicitly. Strict flushing remains the default and recommended setting.
+
+`--speed-benchmark` runs separate, bounded fixtures without loading production
+configuration or state. `--benchmark-destination` must name a dedicated UNC
+subfolder; it creates a unique child with an ownership marker and cleans up only
+that child. Every successful run SHA-256 verifies its copies. See
+[SMALL-FILE-REPORT.md](SMALL-FILE-REPORT.md) for measured NAS results, controls,
+limitations and reproduction commands.
+
+## Source map
+
+`config.rs` parses configuration; `native.rs` contains the Win32/NTFS boundary;
+`store.rs` and `sql/` implement compatible durable state; `copy.rs` handles file
+versions/checkpoints/rate limits; `engine.rs` coordinates discovery and workers;
+`tray.rs` provides native UI. `selftest.rs` and `benchmark.rs` use isolated local
+fixtures. Application inventory stays in SQLite instead of being loaded into RAM.

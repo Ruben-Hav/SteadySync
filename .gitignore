@@ -17,6 +17,9 @@ __pycache__/
 *.py[cod]
 .venv/
 
+# Rust build output; Cargo.lock remains trackable for reproducible app builds
+**/target/
+
 # Machine-specific configuration and secrets; keep examples trackable
 /config.toml
 /config.local.toml

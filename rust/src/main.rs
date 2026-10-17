@@ -313,7 +313,7 @@ fn validate_args(args: &[String]) -> Result<()> {
 }
 fn help() {
     println!(
-        r#"SteadySync Rust 2.3.1 - bounded-memory, eventually consistent NTFS-to-NAS backup
+        r#"SteadySync Rust 2.3.2 - bounded-memory, eventually consistent NTFS-to-NAS backup
 
   steadysync-rust.exe [--config <path>] [--once | --background | --minimized]
   steadysync-rust.exe [--config <path>] --check-config

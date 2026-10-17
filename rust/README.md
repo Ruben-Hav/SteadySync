@@ -19,7 +19,7 @@ From the repository root:
 .\rust\build.ps1 -Test -InteractiveTests
 ```
 
-The current package is staged in `artifacts/releases/2.3.1-rust/`. Unit tests can run
+The current package is staged in `artifacts/releases/2.3.2-rust/`. Unit tests can run
 without administrator rights. The interactive tests briefly create a native
 tray icon and require Explorer in the current desktop session.
 
@@ -144,11 +144,14 @@ adaptive_latency_milliseconds = 10.0
 
 At the defaults, the controller starts at 0.5 MiB/s, measures configured NAS IPv4
 addresses with one small ICMP request per second per address, and waits at least
-30 healthy seconds before increasing. Increases are at most once per 15 seconds,
-by 5% or 0.125 MiB/s, whichever is larger, capped at 0.5 MiB/s per step. Growth
-also requires actual copies to use at least 70% of the existing allowance.
-With continuous healthy demand, reaching 10 MiB/s takes roughly 11 minutes on a
-new network; growth continues beyond that rate while conditions permit it.
+30 healthy seconds before increasing. Ordinary increases are at most once per
+10 seconds, by 7.5% or 0.125 MiB/s, whichever is larger, capped at 0.5 MiB/s per
+step. Growth also requires actual copies to use at least 70% of the existing allowance.
+With continuous healthy demand, a deterministic cold-start simulation reaches
+10 MiB/s in about 6 minutes 20 seconds and 20 MiB/s in about 9 minutes 40 seconds
+on a new network. These timings assume no congestion or copy bottleneck; growth
+continues beyond those rates while conditions permit it. Congestion thresholds
+and recovery holds are unchanged from 2.3.1.
 
 Two consecutive samples with at least 10 ms extra round-trip delay reduce the
 rate by 25%. A single sample with at least 40 ms extra delay halves it. Recovery

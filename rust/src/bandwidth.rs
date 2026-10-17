@@ -322,17 +322,19 @@ impl Controller {
         if self.warm_samples >= 10 && now - self.healthy_since >= 30.0 && now >= self.next_growth {
             if self.demand_rate >= self.rate * 0.7 && now - self.idle_since < 5.0 {
                 let restoring = self.restore_goal.is_some_and(|goal| self.rate < goal);
+                // Grow more readily only while fresh delay and real demand
+                // permit it. Keep startup validation and backoff holds intact.
                 let step =
-                    (self.rate * if restoring { 0.1 } else { 0.05 }).clamp(0.125 * MIB, 0.5 * MIB);
+                    (self.rate * if restoring { 0.1 } else { 0.075 }).clamp(0.125 * MIB, 0.5 * MIB);
                 let next = self.rate + step;
                 self.rate = if restoring {
                     next.min(self.restore_goal.unwrap())
                 } else {
                     next
                 };
-                self.next_growth = now + if restoring { 5.0 } else { 15.0 };
+                self.next_growth = now + if restoring { 5.0 } else { 10.0 };
             } else {
-                self.next_growth = now + 15.0;
+                self.next_growth = now + 10.0;
             }
         }
     }
@@ -568,6 +570,37 @@ mod tests {
         }
     }
     #[test]
+    fn healthy_cold_start_reaches_useful_rates_with_bounded_steps() {
+        let mut c = Controller::new(&config(), 0.0, 0);
+        let mut bytes = 0;
+        let targets = [2.0, 10.0, 20.0];
+        let mut reached = [0; 3];
+        for second in 1..=1200 {
+            let previous = c.rate;
+            feed(&mut c, second, second, &mut bytes, Some(10.0));
+            assert!(c.rate >= previous && c.rate - previous <= 0.5 * MIB);
+            for (index, target) in targets.iter().enumerate() {
+                if reached[index] == 0 && c.rate >= target * MIB {
+                    reached[index] = second;
+                }
+            }
+        }
+        println!("Healthy cold-start seconds to 2/10/20 MiB/s: {reached:?}");
+        assert!(reached[0] > 30 && reached[0] < reached[1] && reached[1] < reached[2]);
+        assert!(
+            reached[0] <= 150,
+            "Healthy ramp took too long to reach 2 MiB/s"
+        );
+        assert!(
+            reached[1] <= 400,
+            "Healthy ramp took too long to reach 10 MiB/s"
+        );
+        assert!(
+            reached[2] <= 600,
+            "Healthy ramp took too long to reach 20 MiB/s"
+        );
+    }
+    #[test]
     fn healthy_load_is_uncapped_and_recovery_stays_cautious() {
         let mut c = Controller::new(&config(), 0.0, 0);
         let mut bytes = 0;
@@ -575,9 +608,11 @@ mod tests {
         assert_eq!(c.rate, 0.5 * MIB);
         feed(&mut c, 30, 30, &mut bytes, Some(10.0));
         assert_eq!(c.rate, 0.625 * MIB);
-        feed(&mut c, 31, 44, &mut bytes, Some(10.0));
+        feed(&mut c, 31, 39, &mut bytes, Some(10.0));
         assert_eq!(c.rate, 0.625 * MIB);
-        feed(&mut c, 45, 1200, &mut bytes, Some(10.0));
+        feed(&mut c, 40, 40, &mut bytes, Some(10.0));
+        assert_eq!(c.rate, 0.75 * MIB);
+        feed(&mut c, 41, 1200, &mut bytes, Some(10.0));
         assert!(
             c.rate > 20.0 * MIB,
             "Adaptive mode still has a hidden fixed ceiling"

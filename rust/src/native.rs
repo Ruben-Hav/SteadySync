@@ -1,5 +1,5 @@
 //! Small Win32 boundary. File owns every kernel handle; discovery buffers never cross threads.
-use crate::model::{Entry, Journal, Source};
+use crate::model::{Entry, FILE, FOLDER, Journal, MOVED_FOLDER, Source};
 use anyhow::{Context, Result, bail, ensure};
 use std::{
     fs::File,
@@ -393,6 +393,64 @@ pub fn resolve(root: &File, reference: &str) -> Result<Option<Source>> {
     let path = PathBuf::from(std::ffi::OsString::from_wide(&path));
     Ok(Some(source_from_file(&file, path)?))
 }
+/// Something in a folder.
+pub struct Child {
+    pub reference: String,
+    pub attributes: u32,
+}
+/// Lists what is directly in a folder, a limited number at a time.
+pub fn folder_contents(
+    folder: &File,
+    mut part: impl FnMut(Vec<Child>) -> Result<()>,
+) -> Result<()> {
+    // Windows wants this aligned to 8 bytes.
+    let mut buffer = vec![0u64; 8 * 1024];
+    let size = buffer.len() * size_of::<u64>();
+    loop {
+        // The buffer outlives this synchronous call.
+        let ok = unsafe {
+            GetFileInformationByHandleEx(
+                folder.as_raw_handle(),
+                FileIdBothDirectoryInfo,
+                buffer.as_mut_ptr().cast(),
+                size as u32,
+            )
+        };
+        if ok == 0 {
+            let e = io::Error::last_os_error();
+            if e.raw_os_error() == Some(ERROR_NO_MORE_FILES as i32) {
+                return Ok(());
+            }
+            return Err(e.into());
+        }
+        let bytes = unsafe { std::slice::from_raw_parts(buffer.as_ptr().cast::<u8>(), size) };
+        part(parse_folder(bytes)?)?;
+    }
+}
+/// Reads FILE_ID_BOTH_DIR_INFO records.
+fn parse_folder(bytes: &[u8]) -> Result<Vec<Child>> {
+    let mut children = Vec::new();
+    let mut offset = 0;
+    loop {
+        let b = bytes
+            .get(offset..)
+            .filter(|b| b.len() >= 104)
+            .context("Truncated folder record")?;
+        let name = b[104..]
+            .get(..u32_at(b, 60) as usize)
+            .context("Truncated name in folder record")?;
+        if name != [b'.', 0] && name != [b'.', 0, b'.', 0] {
+            children.push(Child {
+                reference: format!("{:016X}", u64_at(b, 96)),
+                attributes: u32_at(b, 56),
+            });
+        }
+        match u32_at(b, 0) as usize {
+            0 => return Ok(children),
+            next => offset += next,
+        }
+    }
+}
 pub fn source_from_file(file: &File, path: PathBuf) -> Result<Source> {
     let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { zeroed() };
     if unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) } == 0 {
@@ -635,10 +693,12 @@ pub fn parse_records(bytes: &[u8], priority: i64) -> Result<Vec<Entry>> {
             key: format!("F:{reference}"),
             reference: Some(reference),
             usn,
-            kind: if attributes & FILE_ATTRIBUTE_DIRECTORY != 0 {
-                2
+            kind: if attributes & FILE_ATTRIBUTE_DIRECTORY == 0 {
+                FILE
+            } else if reason & USN_REASON_RENAME_NEW_NAME != 0 {
+                MOVED_FOLDER
             } else {
-                1
+                FOLDER
             },
             relative: None,
             priority,

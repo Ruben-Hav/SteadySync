@@ -8,8 +8,12 @@ ON CONFLICT(volume_id, source_key, operation) DO UPDATE SET
     source_usn=CASE WHEN jobs.state='in_progress' THEN jobs.source_usn ELSE excluded.source_usn END,
     next_source_usn=CASE WHEN jobs.state='in_progress' AND excluded.source_usn > jobs.source_usn
         THEN MAX(COALESCE(jobs.next_source_usn,jobs.source_usn),excluded.source_usn)
+        -- The full scan can find a moved folder just before the change journal does.
+        WHEN jobs.state='in_progress' AND excluded.kind > jobs.kind
+        THEN MAX(COALESCE(jobs.next_source_usn,0),excluded.source_usn+1)
         ELSE jobs.next_source_usn END,
-    kind=excluded.kind,
+    -- A moved folder (3) stays one when something else about it changes (2).
+    kind=MAX(jobs.kind, excluded.kind),
     relative_path=COALESCE(excluded.relative_path, jobs.relative_path),
     state=CASE WHEN jobs.state='in_progress' OR excluded.source_usn=jobs.source_usn THEN jobs.state
         WHEN $quiet > 0 OR jobs.change_not_before_utc > $now THEN 'retry' ELSE 'pending' END,

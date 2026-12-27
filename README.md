@@ -26,7 +26,7 @@ To update, run the new setup file. To uninstall, use **Settings > Apps** in Wind
 - It starts slowly and speeds up while the network stays quiet. The first copy of a full drive can take days, and you can restart your PC in the meantime.
 - To restore something, copy it back from the network folder.
 - Each file has one copy: the newest. Older versions are not kept, so a file you damage is damaged in the backup soon after.
-- Nothing is ever deleted from the backup. Files you delete, rename or move stay there under their old name too.
+- Nothing is ever deleted from the backup. Files you delete, rename or move stay there under their old name too. That is why the Recycle Bin is skipped.
 - Files that a program keeps locked are skipped until they change again. Some lag is normal.
 - It is not a disk image: you can't start Windows from it. Permissions, links and alternate data streams are not copied.
 - Because permissions are not copied, anyone who can open the network folder can read everything in it. Give only yourself access.
@@ -37,8 +37,7 @@ To update, run the new setup file. To uninstall, use **Settings > Apps** in Wind
 
 ## Development
 
-- [`rust/`](rust/README.md): the program, how it works, and all settings and commands.
-- [`rust/VALIDATION.md`](rust/VALIDATION.md): what was tested and measured.
+- [`rust/`](rust/README.md): the program, how it works, what is tested, and all settings and commands.
 - `installer/build.ps1` makes the setup file. It needs Rust, the Visual Studio C++ build tools, Python and [Inno Setup 6](https://jrsoftware.org/isinfo.php).
 - [`src/SteadySync/`](src/SteadySync/README.md): the original C# version, kept as a reference.
 - [`benchmarks/`](benchmarks/README.md): benchmarks of the C# version.

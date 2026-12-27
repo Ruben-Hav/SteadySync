@@ -119,8 +119,9 @@ pub struct Config {
     pub ignored: HashSet<String>,
 }
 /// Folders that are never backed up, wherever they are. NearDisk keeps its index and copies of
-/// files in this one, and those files are on the NAS already.
-const ALWAYS_IGNORED: [&str; 1] = ["NearDiskCache"];
+/// files in the first one, and those files are on the NAS already. What is in the Recycle Bin is
+/// still in the backup at its old place, so deleting a folder must not copy it all again.
+const ALWAYS_IGNORED: [&str; 2] = ["NearDiskCache", "$RECYCLE.BIN"];
 /// Every folder name to skip: these ones and the ones that are always skipped.
 pub fn ignored_folders(names: Vec<String>) -> HashSet<String> {
     names

@@ -4,7 +4,7 @@ use crate::{
     copy::{BUFFER_SIZE, Copier, CopyVolume, SharedStore},
     engine::Workers,
     log::Log,
-    model::{Entry, Job, Journal, Status},
+    model::{Entry, FOLDER, Job, Journal, MOVED_FOLDER, Status},
     native,
     store::{Resolved, Store},
 };
@@ -149,7 +149,7 @@ impl Fixture {
 }
 type Scenario = (&'static str, fn() -> Result<()>);
 pub fn run() -> Result<()> {
-    let scenarios: [Scenario; 19] = [
+    let scenarios: [Scenario; 20] = [
         ("configuration / path boundaries", configuration),
         ("2.0 migration / durable claims / counters", migration),
         ("journal handoff / rollback / fairness", queue),
@@ -163,6 +163,7 @@ pub fn run() -> Result<()> {
         ("locked / missing files and destination failures", failures),
         ("source exclusions / Unicode / long paths", paths),
         ("native file-ID copy / reparse exclusion", identities),
+        ("contents of moved folders", moved_folder),
         ("copy turns / restart / replacement cleanup", copy_turns),
         (
             "growing source cannot extend captured copy extent",
@@ -212,8 +213,8 @@ fn configuration() -> Result<()> {
         "Case-insensitive ignore configuration"
     );
     ensure!(
-        loaded.ignored.contains("neardiskcache"),
-        "NearDisk's cache is skipped without being in the configuration"
+        loaded.ignored.contains("neardiskcache") && loaded.ignored.contains("$recycle.bin"),
+        "NearDisk's cache and the Recycle Bin are skipped without being in the configuration"
     );
     fs::write(
         &path,
@@ -293,6 +294,26 @@ fn migration() -> Result<()> {
         fs::read(&path)? == before,
         "Read-only status changed database"
     );
+    // Every drive is scanned once more after updating from a version that missed moved folders.
+    for (state, scan_from) in [("complete", 500), ("running", 500), ("repair", 0)] {
+        for (version, again) in [(0, true), (1, false)] {
+            s.conn.execute(
+                "UPDATE volumes SET baseline_state=?,mft_cursor='500',journal_gap=0",
+                [state],
+            )?;
+            s.conn
+                .execute_batch(&format!("PRAGMA user_version={version};"))?;
+            s = Store::open(&path, &f.config.settings)?;
+            let status = s.status()?.remove(0);
+            let cursor = if again { scan_from } else { 500 };
+            ensure!(
+                status.journal_gap == again
+                    && status.baseline_state == state
+                    && status.mft_cursor == cursor.to_string(),
+                "Scan once more after updating: {state}, version {version}"
+            );
+        }
+    }
     Ok(())
 }
 fn moved_destination() -> Result<()> {
@@ -464,6 +485,18 @@ fn records() -> Result<()> {
             && records[0].usn == 99,
         "USN v2 parse"
     );
+    for (reason, kind) in [
+        (0u32, FOLDER),
+        (0x8000_1000, FOLDER),
+        (0x8000_2000, MOVED_FOLDER),
+    ] {
+        v2[40..44].copy_from_slice(&reason.to_le_bytes());
+        v2[52..56].copy_from_slice(&0x10u32.to_le_bytes());
+        ensure!(
+            native::parse_records(&v2, 100)?[0].kind == kind,
+            "Kind of folder change {reason:X}"
+        );
+    }
     let mut v3 = vec![0u8; 80];
     v3[..4].copy_from_slice(&80u32.to_le_bytes());
     v3[4..6].copy_from_slice(&3u16.to_le_bytes());
@@ -836,28 +869,194 @@ fn tray() -> Result<()> {
     drop(tray);
     Ok(())
 }
-fn identities() -> Result<()> {
+fn moved_folder() -> Result<()> {
+    use windows_sys::Win32::{Foundation::GENERIC_READ, Storage::FileSystem::*};
+    const MANY: usize = 1500;
+    let f = Fixture::new("moved-folder", |s| s.copy_workers = 4)?;
+    let source = f.root.join("source");
+    let backup = f.root.join("destination");
+    f.file("old/project/a.txt", b"a")?;
+    f.file("old/project/sub/deeper/\u{6587}\u{66f8}.txt", b"deep")?;
+    fs::create_dir(source.join("old/project/empty"))?;
+    for i in 0..MANY {
+        f.file(&format!("old/project/many/file {i}.txt"), b"many")?;
+    }
+    f.file("outside/secret.txt", b"not here")?;
+    junction(&source.join("old/project/link"), &source.join("outside"))?;
+    f.file("deleted/b.txt", b"b")?;
+    f.file("$RECYCLE.BIN/S-1/desktop.ini", b"")?;
+    // The backup from before the move.
+    fs::create_dir_all(backup.join("old/project"))?;
+    fs::write(backup.join("old/project/a.txt"), b"a")?;
+
+    fs::create_dir(source.join("new"))?;
+    fs::rename(source.join("old/project"), source.join("new/renamed"))?;
+    fs::rename(
+        source.join("deleted"),
+        source.join("$RECYCLE.BIN/S-1/$RABC"),
+    )?;
+    // What the change journal has: one record for the folder, and none for what is in it.
+    let change = |path: &str, kind: i64| -> Result<Entry> {
+        let path = source.join(path);
+        let file = native::open(&path, FILE_READ_ATTRIBUTES, FILE_FLAG_BACKUP_SEMANTICS)?;
+        let reference = reference(&path)?;
+        Ok(Entry {
+            key: format!("F:{reference}"),
+            reference: Some(reference),
+            usn: native::file_usn(&file).unwrap_or(0),
+            kind,
+            relative: None,
+            priority: 100,
+            reason: 0x2000,
+        })
+    };
+    let id = f.volume.volume.id;
+    let journal = |entries| f.store.lock().unwrap().persist_journal(id, 7, 200, entries);
+    // The scan has just found the folder when its move is read, followed by another change.
+    let mut scanned = change("new/renamed", FOLDER)?;
+    scanned.priority = 10;
+    f.enqueue(&[scanned])?;
+    let job = f.claim()?;
+    ensure!(job.kind == FOLDER, "Scanned folder");
+    journal(vec![
+        change("new/renamed", MOVED_FOLDER)?,
+        change("new/renamed", FOLDER)?,
+        change("$RECYCLE.BIN/S-1/$RABC", MOVED_FOLDER)?,
+    ])?;
+    {
+        let mut s = f.store.lock().unwrap();
+        s.complete(&job, 0, false, false)?;
+        s.flush(true)?;
+        ensure!(s.active_count(id)? == 2, "The move was lost");
+    }
+    let root = native::open(&source, GENERIC_READ, FILE_FLAG_BACKUP_SEMANTICS)?;
+    let volume = CopyVolume {
+        volume: f.volume.volume.clone(),
+        root: Some(Arc::new(root)),
+    };
+    let copy = || -> Result<Status> {
+        let mut workers = Workers::start(
+            f.config.clone(),
+            f.store.clone(),
+            f.log.clone(),
+            vec![volume.clone()],
+            Arc::new(AtomicBool::new(false)),
+        )?;
+        drain(&mut workers, &f.store, id)?;
+        workers.shutdown()?;
+        Ok(f.store.lock().unwrap().status()?.remove(0))
+    };
+    let status = copy()?;
+    ensure!(
+        status.copied_files == MANY as i64 + 2 && status.failed == 0,
+        "Copied {} files, {} failed",
+        status.copied_files,
+        status.failed
+    );
+    let moved = backup.join("new/renamed");
+    ensure!(
+        fs::read(moved.join("a.txt"))? == b"a"
+            && fs::read(moved.join("sub/deeper/\u{6587}\u{66f8}.txt"))? == b"deep"
+            && moved.join("empty").is_dir()
+            && fs::read_dir(moved.join("many"))?.count() == MANY,
+        "Contents of a moved folder"
+    );
+    ensure!(
+        fs::read(backup.join("old/project/a.txt"))? == b"a",
+        "The backup at the old place must stay"
+    );
+    ensure!(!moved.join("link").exists(), "Junction followed");
+    ensure!(
+        !backup.join("$RECYCLE.BIN").exists(),
+        "A deleted folder was copied again"
+    );
+    // Moving something back only copies what is not there yet.
+    fs::rename(source.join("new/renamed"), source.join("old/project"))?;
+    journal(vec![change("old/project", MOVED_FOLDER)?])?;
+    ensure!(
+        copy()?.copied_files == status.copied_files + MANY as i64 + 1,
+        "Files that were already there were copied again"
+    );
+    Ok(())
+}
+/// Directory junctions can be created without developer mode or symlink privileges.
+fn junction(link: &Path, target: &Path) -> Result<()> {
     use std::os::windows::io::AsRawHandle;
     use windows_sys::Win32::{
-        Foundation::*,
-        Storage::FileSystem::*,
+        Foundation::GENERIC_WRITE,
+        Storage::FileSystem::{FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT},
         System::{IO::DeviceIoControl, Ioctl::FSCTL_SET_REPARSE_POINT},
     };
+    fs::create_dir(link)?;
+    let print = target.to_string_lossy();
+    let substitute = format!("\\??\\{print}");
+    let mut paths = Vec::new();
+    for ch in substitute
+        .encode_utf16()
+        .chain(Some(0))
+        .chain(print.encode_utf16())
+        .chain(Some(0))
+    {
+        paths.extend_from_slice(&ch.to_le_bytes());
+    }
+    let sublen = (substitute.encode_utf16().count() * 2) as u16;
+    let printlen = (print.encode_utf16().count() * 2) as u16;
+    let mut data = Vec::new();
+    data.extend_from_slice(&0xA0000003u32.to_le_bytes());
+    data.extend_from_slice(&((8 + paths.len()) as u16).to_le_bytes());
+    data.extend_from_slice(&0u16.to_le_bytes());
+    for value in [0, sublen, sublen + 2, printlen] {
+        data.extend_from_slice(&value.to_le_bytes());
+    }
+    data.extend_from_slice(&paths);
+    let handle = native::open(
+        link,
+        GENERIC_WRITE,
+        FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
+    )?;
+    let mut returned = 0;
+    ensure!(
+        unsafe {
+            DeviceIoControl(
+                handle.as_raw_handle(),
+                FSCTL_SET_REPARSE_POINT,
+                data.as_ptr().cast(),
+                data.len() as u32,
+                std::ptr::null_mut(),
+                0,
+                &mut returned,
+                std::ptr::null_mut(),
+            )
+        } != 0,
+        "Create test junction: {}",
+        std::io::Error::last_os_error()
+    );
+    Ok(())
+}
+/// The number Windows has for a file or folder, as in the change journal.
+fn reference(path: &Path) -> Result<String> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::*;
+    let file = native::open(path, FILE_READ_ATTRIBUTES, FILE_FLAG_BACKUP_SEMANTICS)?;
+    let mut info = BY_HANDLE_FILE_INFORMATION::default();
+    ensure!(
+        unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) } != 0,
+        "Read file identity"
+    );
+    Ok(format!(
+        "{:016X}",
+        ((info.nFileIndexHigh as u64) << 32) | info.nFileIndexLow as u64
+    ))
+}
+fn identities() -> Result<()> {
+    use windows_sys::Win32::{Foundation::*, Storage::FileSystem::*};
     let f = Fixture::new("identities", |_| {})?;
     f.file("payload", b"native file-ID copy")?;
     let source_path = f.root.join("source/payload");
     let source = native::probe_identity(&source_path)?;
     let file = native::open(&source_path, GENERIC_READ, FILE_FLAG_BACKUP_SEMANTICS)?;
     let usn = native::file_usn(&file).context("Read file USN through a synchronous file handle")?;
-    let mut info = BY_HANDLE_FILE_INFORMATION::default();
-    ensure!(
-        unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) } != 0,
-        "Read file identity"
-    );
-    let id = format!(
-        "{:016X}",
-        ((info.nFileIndexHigh as u64) << 32) | info.nFileIndexLow as u64
-    );
+    let id = reference(&source_path)?;
     let mut entry = f.entry("payload", usn, 10);
     entry.key = format!("F:{id}");
     entry.reference = Some(id);
@@ -884,56 +1083,11 @@ fn identities() -> Result<()> {
             && source.size == 19,
         "Native file-ID copy failed"
     );
-    // Directory junctions can be created without developer mode or symlink privileges.
     let target = f.root.join("source/target");
     fs::create_dir(&target)?;
     fs::write(target.join("protected"), b"unchanged")?;
     let link = f.root.join("source/junction");
-    fs::create_dir(&link)?;
-    let print = target.to_string_lossy();
-    let substitute = format!("\\??\\{print}");
-    let mut paths = Vec::new();
-    for ch in substitute
-        .encode_utf16()
-        .chain(Some(0))
-        .chain(print.encode_utf16())
-        .chain(Some(0))
-    {
-        paths.extend_from_slice(&ch.to_le_bytes());
-    }
-    let sublen = (substitute.encode_utf16().count() * 2) as u16;
-    let printlen = (print.encode_utf16().count() * 2) as u16;
-    let mut data = Vec::new();
-    data.extend_from_slice(&0xA0000003u32.to_le_bytes());
-    data.extend_from_slice(&((8 + paths.len()) as u16).to_le_bytes());
-    data.extend_from_slice(&0u16.to_le_bytes());
-    for value in [0, sublen, sublen + 2, printlen] {
-        data.extend_from_slice(&value.to_le_bytes());
-    }
-    data.extend_from_slice(&paths);
-    let handle = native::open(
-        &link,
-        GENERIC_WRITE,
-        FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
-    )?;
-    let mut returned = 0;
-    ensure!(
-        unsafe {
-            DeviceIoControl(
-                handle.as_raw_handle(),
-                FSCTL_SET_REPARSE_POINT,
-                data.as_ptr().cast(),
-                data.len() as u32,
-                std::ptr::null_mut(),
-                0,
-                &mut returned,
-                std::ptr::null_mut(),
-            )
-        } != 0,
-        "Create test junction: {}",
-        std::io::Error::last_os_error()
-    );
-    drop(handle);
+    junction(&link, &target)?;
     ensure!(
         native::probe_identity(&link)?.attributes & FILE_ATTRIBUTE_REPARSE_POINT != 0,
         "File-ID resolution followed a junction"
@@ -1325,6 +1479,10 @@ mod tests {
     #[test]
     fn unicode_and_exclusions() {
         paths().unwrap()
+    }
+    #[test]
+    fn contents_of_moved_folders() {
+        moved_folder().unwrap()
     }
     #[test]
     fn native_file_id_and_reparse() {

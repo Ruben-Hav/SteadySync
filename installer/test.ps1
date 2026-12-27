@@ -7,7 +7,7 @@ $program = "$env:ProgramFiles\SteadySync\SteadySync.exe"
 $data = "$env:APPDATA\SteadySync"
 $backup = '\\localhost\Backups\MyPC\X'
 
-Add-Type -AssemblyName System.Windows.Forms, System.Drawing
+Add-Type -AssemblyName System.Windows.Forms, System.Drawing, Microsoft.VisualBasic
 Add-Type @'
 using System; using System.Runtime.InteropServices;
 public static class Wizard {
@@ -113,6 +113,25 @@ Check 'a file is backed up' { (Text 'Documents\letter.txt') -eq 'first' }
 Check 'a change is backed up' { (Text 'Documents\letter.txt') -eq 'second' }
 Rename-Item X:\Documents\letter.txt note.txt
 Check 'a renamed file is backed up, and the old one stays' { (Text 'Documents\note.txt') -eq 'second' -and (Text 'Documents\letter.txt') }
+New-Item X:\Documents\Project\Photos, X:\Archive -ItemType Directory | Out-Null
+'plan' | Set-Content X:\Documents\Project\plan.txt
+1..30 | ForEach-Object { "photo $_" | Set-Content "X:\Documents\Project\Photos\$_.txt" }
+Check 'a folder is backed up' {
+    (Text 'Documents\Project\plan.txt') -eq 'plan' -and -not (1..30 | Where-Object { (Text "Documents\Project\Photos\$_.txt") -ne "photo $_" })
+}
+[IO.Directory]::Move('X:\Documents\Project', 'X:\Archive\Old')
+Check 'everything in a moved folder is backed up, and the old copy stays' {
+    (Text 'Archive\Old\plan.txt') -eq 'plan' -and (Text 'Documents\Project\plan.txt') -eq 'plan' -and
+    -not (1..30 | Where-Object { (Text "Archive\Old\Photos\$_.txt") -ne "photo $_" })
+}
+[Microsoft.VisualBasic.FileIO.FileSystem]::DeleteDirectory('X:\Archive\Old', 'OnlyErrorDialogs', 'SendToRecycleBin')
+'later' | Set-Content X:\Documents\later.txt
+Check 'the backup goes on after deleting a folder' { (Text 'Documents\later.txt') -eq 'later' }
+Start-Sleep 5
+Check 'a deleted folder stays in the backup, without the Recycle Bin' {
+    (Get-ChildItem 'X:\$RECYCLE.BIN' -Recurse -Force -Filter plan.txt) -and (Text 'Archive\Old\plan.txt') -eq 'plan' -and
+    -not (Test-Path -LiteralPath ($backup + '\$RECYCLE.BIN'))
+} 1
 Check 'the cache of NearDisk is skipped' { -not (Test-Path "$backup\NearDiskCache\cache.txt") } 1
 
 # Update it while it runs.
@@ -128,6 +147,10 @@ Check 'with the same settings' { (Text 'Documents\note.txt') -eq 'third' -and (G
 $shortcut = (New-Object -ComObject WScript.Shell).CreateShortcut("$env:ProgramData\Microsoft\Windows\Start Menu\Programs\SteadySync settings.lnk")
 Stop-ScheduledTask SteadySync
 Check 'it can be stopped' { -not (Engine) }
+# Like after a version before 2.5.2: a file is missing, and only a new full scan can find that.
+Remove-Item "$backup\Documents\later.txt"
+python -c "import sqlite3; sqlite3.connect('C:/ProgramData/SteadySync/state-final.db').execute('PRAGMA user_version=0')"
+if ($LASTEXITCODE) { throw 'failed: change the version of the state database' }
 Start-Process $shortcut.TargetPath $shortcut.Arguments
 Check 'the settings open from the Start menu' { [Settings]::Open }
 [Settings]::Type(10, '4')
@@ -135,6 +158,7 @@ Check 'the settings open from the Start menu' { [Settings]::Open }
 Check 'saving starts a backup that was not running' { (Engine) -and (Get-Content "$data\config.toml" -Raw) -match 'copy_workers = 4' }
 'fourth' | Set-Content X:\Documents\note.txt
 Check 'and it works' { (Text 'Documents\note.txt') -eq 'fourth' }
+Check 'after an update from an older version, missing files are backed up' { (Text 'Documents\later.txt') -eq 'later' }
 
 $entry = Get-ItemProperty 'HKLM:\Software\Microsoft\Windows\CurrentVersion\Uninstall\*' | Where-Object DisplayName -like 'SteadySync*'
 "installed as: $($entry.DisplayName) $($entry.DisplayVersion)"

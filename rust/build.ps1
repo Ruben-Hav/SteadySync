@@ -30,7 +30,6 @@ Copy-Item -LiteralPath $binary -Destination (Join-Path $package 'steadysync-rust
 Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'target\release\steadysync-background.exe') -Destination (Join-Path $package 'SteadySync.exe')
 Copy-Item -LiteralPath (Join-Path $projectRoot 'config.example.toml') -Destination $package
 Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'README.md') -Destination $package
-Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'VALIDATION.md') -Destination $package
 foreach($report in @('SMALL-FILE-REPORT.md','PORT-VALIDATION.md')) {
     if(Test-Path -LiteralPath (Join-Path $PSScriptRoot $report)) {
         Copy-Item -LiteralPath (Join-Path $PSScriptRoot $report) -Destination $package

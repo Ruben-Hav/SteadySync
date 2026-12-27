@@ -2,7 +2,7 @@ use crate::{
     bandwidth::{Budget, Pacer, write_chunk},
     config::Config,
     log::Log,
-    model::{Job, Source, Volume},
+    model::{Entry, FILE, FOLDER, Job, MOVED_FOLDER, Source, Volume},
     native,
     rate::Traffic,
     store::{Resolved, Store},
@@ -24,14 +24,18 @@ use std::{
 use windows_sys::Win32::{
     Foundation::GENERIC_READ,
     Storage::FileSystem::{
-        FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
-        FILE_FLAG_SEQUENTIAL_SCAN,
+        FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS,
+        FILE_FLAG_OPEN_REPARSE_POINT, FILE_FLAG_SEQUENTIAL_SCAN, FILE_LIST_DIRECTORY,
     },
 };
 
 pub type SharedStore = Arc<Mutex<Store>>;
 pub type Cancellation = Arc<AtomicBool>;
 pub const BUFFER_SIZE: usize = 512 * 1024;
+/// What is in a moved folder goes after new changes (100) and before the full scan (10).
+/// Files go before folders, so that the queue doesn't have to hold a whole tree at once.
+const MOVED_FILE_PRIORITY: i64 = 50;
+const MOVED_FOLDER_PRIORITY: i64 = 49;
 
 pub struct Wake {
     pending: Mutex<bool>,
@@ -265,7 +269,8 @@ impl Copier {
                 // Recheck the source; missing destinations or a disconnected NAS must retain work.
                 let disappeared = matches!(volume.resolve(job), Ok(None));
                 let mut store = self.store.lock().unwrap();
-                if matches!(code, Some(32 | 33)) {
+                // Skipping a folder would skip everything in it, so that is tried again.
+                if matches!(code, Some(32 | 33)) && job.kind != MOVED_FOLDER {
                     store.complete(job, 0, false, true)?
                 } else if code == Some(5) {
                     store.fail(job, &message)?
@@ -286,7 +291,11 @@ impl Copier {
         buffer: &mut [u8],
         cancel: &AtomicBool,
     ) -> Result<()> {
-        ensure!(matches!(job.kind, 1 | 2), "Unknown job kind {}", job.kind);
+        ensure!(
+            matches!(job.kind, FILE | FOLDER | MOVED_FOLDER),
+            "Unknown job kind {}",
+            job.kind
+        );
         self.limiter.file(cancel)?;
         let Some(source) = volume.resolve(job)? else {
             return self.store.lock().unwrap().complete(job, 0, false, false);
@@ -326,6 +335,9 @@ impl Copier {
         let _lease = self.destination_lease(key, cancel)?;
         if source.directory {
             self.directories.lock().unwrap().ensure(&destination)?;
+            if job.kind == MOVED_FOLDER {
+                self.queue_contents(job, &source.path, cancel)?;
+            }
             return self.store.lock().unwrap().complete(job, 0, false, false);
         }
         if destination_matches(&destination, &source) {
@@ -490,6 +502,39 @@ impl Copier {
             .complete(job, source.size, true, false)?;
         self.traffic.completed();
         Ok(())
+    }
+    /// Windows only reports that the folder itself has moved, not what is in it.
+    fn queue_contents(&self, job: &Job, folder: &Path, cancel: &AtomicBool) -> Result<()> {
+        let folder = native::open(
+            folder,
+            FILE_LIST_DIRECTORY,
+            FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
+        )?;
+        native::folder_contents(&folder, |children| {
+            ensure!(!cancel.load(Ordering::Relaxed), "Copy cancelled");
+            let entries: Vec<_> = children
+                .into_iter()
+                .filter(|child| child.attributes & FILE_ATTRIBUTE_REPARSE_POINT == 0)
+                .map(|child| {
+                    let folder = child.attributes & FILE_ATTRIBUTE_DIRECTORY != 0;
+                    let (kind, priority) = if folder {
+                        (MOVED_FOLDER, MOVED_FOLDER_PRIORITY)
+                    } else {
+                        (FILE, MOVED_FILE_PRIORITY)
+                    };
+                    Entry {
+                        key: format!("F:{}", child.reference),
+                        reference: Some(child.reference),
+                        usn: job.usn,
+                        kind,
+                        relative: None,
+                        priority,
+                        reason: 0,
+                    }
+                })
+                .collect();
+            self.store.lock().unwrap().queue(job.volume, &entries)
+        })
     }
     fn ignored(&self, path: &Path, relative: &Path) -> bool {
         let source = plain(path).to_lowercase();

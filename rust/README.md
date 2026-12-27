@@ -91,7 +91,8 @@ running process. If it cannot start with the new settings, it goes back to the
 previous file and says why.
 
 The folder `NearDiskCache` is always skipped, without being in the list. NearDisk keeps
-its index there, and copies of files that are on the NAS already.
+its index there, and copies of files that are on the NAS already. `$RECYCLE.BIN` is
+skipped too: what is in it is still in the backup under its old name.
 
 ## Together with NearDisk
 
@@ -110,6 +111,10 @@ and `state.db`; a configuration that relied on those starts a new full scan.
 - Incremental MFT baseline and USN journal discovery, including 64/128-bit file
   identities and persistent repair after a journal gap. Malformed or unknown
   record formats stop that batch without acknowledging its cursor.
+- Windows reports a moved or renamed folder as one change, without the files in it. Its
+  contents are queued one folder at a time, after new changes and before the full scan.
+  Files that are already at the new place are not copied again. Versions before 2.5.2
+  missed these files, so the first start after updating scans every drive once more.
 - At startup the change journal of the Windows drive is enlarged to at least 512 MiB.
   Windows' usual 32 MiB can be overwritten before it is read, which forces a repair
   scan of the whole drive. Existing records are kept, a journal is never made smaller,
@@ -248,8 +253,7 @@ outside the timed copy interval. JSON includes active total/private working set,
 private commit, CPU, throughput and claim counts. Private working set corresponds
 to Task Manager's usual Memory column. `--tray` includes the native status UI.
 
-This is a local workload, not a full-drive/NAS acceptance test. See
-[VALIDATION.md](VALIDATION.md) for measured results and remaining validation scope.
+This is a local workload, not a full-drive/NAS acceptance test.
 
 For the matched C# AOT comparison, build the reference harness and run:
 
@@ -291,6 +295,14 @@ subfolder; it creates a unique child with an ownership marker and cleans up only
 that child. Every successful run SHA-256 verifies its copies. See
 [SMALL-FILE-REPORT.md](SMALL-FILE-REPORT.md) for measured NAS results, controls,
 limitations and reproduction commands.
+
+## What is tested
+
+GitHub runs the unit tests and `--self-test` for every push. `installer/test.ps1` then
+installs SteadySync on a clean Windows Server 2025, backs up a small NTFS drive to a
+network folder, changes, renames, moves and deletes files, updates, and uninstalls.
+
+Not tested: Windows 10, a real sign-in, a power cut, and losing the network in the middle of a copy.
 
 ## Source map
 

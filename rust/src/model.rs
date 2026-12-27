@@ -1,5 +1,11 @@
 use serde::Serialize;
 
+/// The kinds of jobs. The state database keeps these numbers.
+pub const FILE: i64 = 1;
+pub const FOLDER: i64 = 2;
+/// A folder that was moved or renamed, so what is in it has to be backed up at its new place too.
+pub const MOVED_FOLDER: i64 = 3;
+
 #[derive(Clone, Debug)]
 pub struct Entry {
     pub key: String,

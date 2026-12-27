@@ -116,6 +116,13 @@ impl Store {
             s.conn.execute(include_str!("sql/recover.sql"),named_params!{"$now":timestamp()})?;
             s.conn.execute_batch("CREATE INDEX IF NOT EXISTS ix_jobs_pending_lane ON jobs(volume_id,copy_lane,priority DESC,source_usn,id) WHERE state='pending'; CREATE INDEX IF NOT EXISTS ix_jobs_due ON jobs(next_attempt_utc,id) WHERE state='retry'; DROP INDEX IF EXISTS ix_jobs_ready; DROP INDEX IF EXISTS ix_jobs_pending_order;")?;
             s.conn.execute_batch(include_str!("sql/counters.sql"))?;
+            // Before 2.5.2 the contents of moved folders were missed, so scan every drive once more.
+            // The gap makes that happen after a first scan or a finished one.
+            let version:i64=s.conn.query_row("PRAGMA user_version",[],|r|r.get(0))?;
+            if version<1 {
+                s.conn.execute("UPDATE volumes SET journal_gap=1,mft_cursor=CASE WHEN baseline_state='repair' THEN '0' ELSE mft_cursor END",[])?;
+                s.conn.execute_batch("PRAGMA user_version=1;")?;
+            }
             Ok(())
         })
     }
@@ -176,6 +183,9 @@ impl Store {
             stmt.execute(named_params!{"$volume":volume,"$key":e.key,"$reference":e.reference,"$usn":e.usn,"$kind":e.kind,"$path":e.relative,"$priority":e.priority,"$now":now,"$until":until,"$quiet":self.settings.change_debounce_seconds,"$maximum":self.settings.max_change_debounce_seconds})?;
         }
         Ok(())
+    }
+    pub fn queue(&mut self, volume: i64, entries: &[Entry]) -> Result<()> {
+        self.transaction(|s| s.upsert(volume, entries))
     }
     pub fn persist_mft(
         &mut self,
@@ -563,11 +573,14 @@ fn coalesce(entries: Vec<Entry>, window: &mut HashMap<String, Entry>) -> Vec<Ent
         if let Some(previous) = window.get_mut(&entry.key) {
             let reasons = previous.reason | entry.reason;
             let priority = previous.priority.max(entry.priority);
+            // A folder that was moved and then changed is still a moved one.
+            let kind = previous.kind.max(entry.kind);
             if entry.usn >= previous.usn {
                 *previous = entry
             }
             previous.reason = reasons;
             previous.priority = priority;
+            previous.kind = kind;
         } else {
             if window.len() == 4096 {
                 out.extend(

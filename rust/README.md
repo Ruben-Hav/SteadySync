@@ -19,7 +19,7 @@ From the repository root:
 .\rust\build.ps1 -Test -InteractiveTests
 ```
 
-The current package is staged in `artifacts/releases/2.3.2-rust/`. Unit tests can run
+The current package is staged in `artifacts/releases/2.4.0-rust/`. Unit tests can run
 without administrator rights. The interactive tests briefly create a native
 tray icon and require Explorer in the current desktop session.
 
@@ -69,14 +69,12 @@ In an elevated PowerShell, probe NTFS access and start:
 .\rust\target\release\steadysync-rust.exe --config .\config.toml
 ```
 
-For background operation, use a separate hidden process:
-
-```powershell
-Start-Process -FilePath 'D:\SteadySync\rust\target\release\steadysync-rust.exe' -ArgumentList '--config "D:\SteadySync\config.toml" --background' -WindowStyle Hidden
-```
-
-`--minimized` is an alias. Foreground Ctrl+C requests a durable shutdown;
-background operation detaches its console and retains the native tray icon.
+For background operation, start `SteadySync.exe` from the staged package (built as
+`steadysync-background.exe`). It never has a console window and shows a message if
+it cannot start. Use it for the logon task. Without a `config.toml` it opens the
+settings window first and saves to `%APPDATA%\SteadySync\config.toml`.
+In the console program, `--background` (or `--minimized`) only detaches the console,
+so a window can flash. Foreground Ctrl+C requests a durable shutdown.
 `--once` performs one discovery cycle and at most one copy per configured volume.
 `--status` and `--find-job <pattern>` return read-only JSON diagnostics.
 `--open-id-probe <local-file>` checks Windows file-ID resolution without scanning
@@ -85,12 +83,31 @@ the installed executable and elevated background logon task were switched to Rus
 on 16 October 2026; see `VALIDATION.md` for the verified deployment and rollback
 snapshot. Building again does not automatically update that installation.
 
+## Settings
+
+Click the gear in the tray panel, or run `steadysync-rust.exe --settings`. The
+window edits copy workers, speed limits, drives, ignored folder names, and the log
+and state files. Other keys and comments in `config.toml` are kept, and the previous
+file stays next to it as `config.toml.bak`. Saving restarts the engine inside the
+running process. If it cannot start with the new settings, it goes back to the
+previous file and says why.
+
+Defaults are 8 copy workers, 250 files/s, 10 MiB/s (only used when
+`adaptive_bandwidth` is off), `%APPDATA%\SteadySync\sync.log` and
+`C:\ProgramData\SteadySync\state-final.db`. Before 2.4.0 the defaults were 2 workers
+and `state.db`; a configuration that relied on those starts a new full scan.
+
 ## Behavior and resource bounds
 
 - Incremental MFT baseline and USN journal discovery, including 64/128-bit file
   identities and persistent repair after a journal gap. Malformed or unknown
   record formats stop that batch without acknowledging its cursor.
-- Two persistent copy workers by default, configurable from one to eight, each
+- At startup the change journal of the Windows drive is enlarged to at least 512 MiB.
+  Windows' usual 32 MiB can be overwritten before it is read, which forces a repair
+  scan of the whole drive. Existing records are kept, a journal is never made smaller,
+  and a failure is only logged. Other drives are left alone unless their
+  `[[mappings]]` entry sets `journal_megabytes` (32 to 4096, or 0 for never).
+- Eight persistent copy workers by default, configurable from one to eight, each
   with one reusable 512 KiB buffer. Files larger than 1 MiB use at most two bulk
   permits by default, and yield after a durable 32 MiB turn. Indexed ordinary/bulk
   lanes let small jobs pass yielded files; waiting bulk jobs retain a dispatch share.
@@ -122,8 +139,9 @@ snapshot. Building again does not automatically update that installation.
   destination deletion remains disabled. ACLs, alternate streams, exact hard-link topology, and a
   bootable disk image are outside the backup format.
 
-Changing a destination with outstanding jobs or configuring overlapping source
-and destination trees is rejected rather than reusing an unsafe partial path.
+Changing a destination drops partial copies made at the old one and starts a full
+scan that skips files the new destination already has. Nothing is deleted at the old
+destination. Overlapping source and destination trees are rejected.
 
 ## Conservative adaptive bandwidth
 

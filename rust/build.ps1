@@ -22,9 +22,11 @@ if ($InteractiveTests) {
     & $binary --self-test
     if ($LASTEXITCODE -ne 0) { throw 'Interactive Rust self-tests failed.' }
 }
-$package = Join-Path $projectRoot 'artifacts\releases\2.3.2-rust'
+$package = Join-Path $projectRoot 'artifacts\releases\2.4.0-rust'
 New-Item -ItemType Directory -Path $package -Force | Out-Null
 Copy-Item -LiteralPath $binary -Destination (Join-Path $package 'steadysync-rust.exe')
+# The same engine without a console window: the one to start at sign-in.
+Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'target\release\steadysync-background.exe') -Destination (Join-Path $package 'SteadySync.exe')
 Copy-Item -LiteralPath (Join-Path $projectRoot 'config.example.toml') -Destination $package
 Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'README.md') -Destination $package
 Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'VALIDATION.md') -Destination $package

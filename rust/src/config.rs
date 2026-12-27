@@ -9,6 +9,25 @@ use std::{
 pub struct Mapping {
     pub local: String,
     pub remote: String,
+    /// Smallest NTFS change journal for this drive; 0 leaves the existing one alone.
+    #[serde(default)]
+    pub journal_megabytes: Option<u32>,
+}
+/// Windows defaults to 32 MiB, which a busy system drive can overwrite before it is read.
+const SYSTEM_DRIVE_JOURNAL_MEGABYTES: u32 = 512;
+impl Mapping {
+    pub fn journal_minimum(&self) -> u64 {
+        let megabytes = self.journal_megabytes.unwrap_or_else(|| {
+            let system = std::env::var("SystemDrive").unwrap_or_else(|_| "C:".into());
+            match self.local.get(..2) {
+                Some(drive) if drive.eq_ignore_ascii_case(&system) => {
+                    SYSTEM_DRIVE_JOURNAL_MEGABYTES
+                }
+                _ => 0,
+            }
+        });
+        u64::from(megabytes) * 1024 * 1024
+    }
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -52,11 +71,11 @@ impl Default for Settings {
             state_file: PathBuf::from(
                 std::env::var_os("ProgramData").unwrap_or_else(|| "C:\\ProgramData".into()),
             )
-            .join("SteadySync/state.db"),
+            .join("SteadySync/state-final.db"),
             max_pending_baseline_jobs: 25_000,
             copy_checkpoint_megabytes: 32,
             idle_poll_seconds: 5,
-            copy_workers: 2,
+            copy_workers: 8,
             journal_poll_milliseconds: 1_000,
             state_batch_size: 16,
             state_flush_milliseconds: 250,
@@ -102,7 +121,7 @@ pub struct Config {
 impl Config {
     pub fn load(path: &Path) -> Result<Self> {
         let text = std::fs::read_to_string(path).context("Read configuration")?;
-        let mut doc: Document = toml::from_str(text.trim_start_matches('\u{feff}'))
+        let mut doc: Document = toml_edit::de::from_str(text.trim_start_matches('\u{feff}'))
             .context("Parse configuration TOML")?;
         ensure!(
             !doc.mappings.is_empty(),
@@ -135,6 +154,10 @@ impl Config {
             ensure!(
                 !m.local.eq_ignore_ascii_case(&m.remote),
                 "Source and destination must differ"
+            );
+            ensure!(
+                matches!(m.journal_megabytes, None | Some(0 | 32..=4096)),
+                "journal_megabytes must be 0 or between 32 and 4096"
             );
         }
         for source in &doc.mappings {

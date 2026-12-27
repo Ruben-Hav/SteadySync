@@ -1,5 +1,7 @@
-# Copy to config.toml and replace the destination with your own SMB share.
+# Copy to config.toml and replace the destination with your own SMB share,
+# or use the settings window (gear in the tray panel, or --settings).
 [settings]
+copy_workers = 8
 # Used only in fixed mode (adaptive_bandwidth = false):
 # max_megabytes_per_second = 10.0
 max_files_per_second = 250
@@ -8,9 +10,12 @@ adaptive_bandwidth = true
 adaptive_start_megabytes_per_second = 0.5
 adaptive_min_megabytes_per_second = 0.125
 adaptive_latency_milliseconds = 10.0
-state_file = "C:\\ProgramData\\SteadySync\\state.db"
+state_file = "C:\\ProgramData\\SteadySync\\state-final.db"
 log_file = "C:\\ProgramData\\SteadySync\\sync.log"
 
 [[mappings]]
 local = "C:\\"
 remote = "\\\\nas\\Backups\\MyPC\\C"
+# Smallest NTFS change journal for this drive. Default: 512 on the Windows drive,
+# other drives are left alone. 0 never changes it.
+# journal_megabytes = 512

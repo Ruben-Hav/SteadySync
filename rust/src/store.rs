@@ -129,7 +129,16 @@ impl Store {
         if let Some(existing)=self.conn.query_row("SELECT id,local_root,remote_root,journal_id,next_usn,mft_cursor,baseline_state,journal_gap,volume_serial FROM volumes WHERE local_root=? COLLATE NOCASE",[&mapping.local],|r|Ok((read_volume(r)?,r.get::<_,String>(8)?))).optional()? {
             ensure!(existing.1.eq_ignore_ascii_case(serial),"Volume identity changed for {}; refusing to reuse its state",mapping.local);
             let mut v=existing.0;
-            ensure!(v.remote.eq_ignore_ascii_case(&mapping.remote) || self.active_count(v.id)?==0,"Destination changed with outstanding jobs; finish or explicitly migrate their state first");
+            if !v.remote.eq_ignore_ascii_case(&mapping.remote) {
+                // Partial copies stay behind at the old destination, and the new one may be empty.
+                // The full scan skips files that are already there.
+                self.transaction(|s| {
+                    s.conn.execute("UPDATE jobs SET partial_bytes=0,temporary_name=NULL WHERE volume_id=?",[v.id])?;
+                    s.repair(v.id)
+                })?;
+                v.cursor=0;
+                v.baseline="repair".into();
+            }
             self.conn.execute("UPDATE volumes SET remote_root=?1,filesystem=?2,updated_utc=?3 WHERE id=?4",params![mapping.remote,filesystem,timestamp(),v.id])?;
             v.remote=mapping.remote.clone();return Ok(v)
         }

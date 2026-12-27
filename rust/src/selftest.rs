@@ -82,6 +82,7 @@ impl Fixture {
         let mapping = Mapping {
             local: root_string(&root.join("source")),
             remote: root_string(&root.join("destination")),
+            journal_megabytes: None,
         };
         let config = Arc::new(Config {
             settings,
@@ -149,10 +150,11 @@ impl Fixture {
 }
 type Scenario = (&'static str, fn() -> Result<()>);
 pub fn run() -> Result<()> {
-    let scenarios: [Scenario; 18] = [
+    let scenarios: [Scenario; 19] = [
         ("configuration / path boundaries", configuration),
         ("2.0 migration / durable claims / counters", migration),
         ("journal handoff / rollback / fairness", queue),
+        ("changed destination starts a full scan", moved_destination),
         ("coalescing / filtering / cooldown persistence", journal),
         ("USN v2/v3 parsing / malformed records", records),
         ("bounded workers / content and timestamps", workers),
@@ -218,6 +220,40 @@ fn configuration() -> Result<()> {
         Config::load(&path).is_err(),
         "Invalid worker count accepted"
     );
+    let system = std::env::var("SystemDrive")?;
+    let minimum = |local: &str, journal_megabytes| {
+        Mapping {
+            local: local.into(),
+            remote: String::new(),
+            journal_megabytes,
+        }
+        .journal_minimum()
+            >> 20
+    };
+    ensure!(
+        minimum(&format!("{}\\", system.to_lowercase()), None) == 512
+            && minimum("?:\\", None) == 0
+            && minimum(&format!("{system}\\"), Some(0)) == 0
+            && minimum("?:\\", Some(128)) == 128,
+        "Change journal minimum per drive"
+    );
+    for (megabytes, valid) in [
+        (0, true),
+        (32, true),
+        (4096, true),
+        (31, false),
+        (4097, false),
+    ] {
+        let line = format!("\njournal_megabytes = {megabytes}\n[ignore]");
+        fs::write(&path, text.replace("\n[ignore]", &line))?;
+        let loaded = Config::load(&path);
+        ensure!(
+            loaded.is_ok() == valid
+                && loaded.is_ok_and(|c| c.mappings[0].journal_megabytes == Some(megabytes))
+                    == valid,
+            "journal_megabytes = {megabytes}"
+        );
+    }
     ensure!(
         crate::copy::relative_path(Path::new("C:\\a"), Path::new("C:\\ab\\b"))?.is_none(),
         "Sibling path escaped source root"
@@ -253,6 +289,47 @@ fn migration() -> Result<()> {
     ensure!(
         fs::read(&path)? == before,
         "Read-only status changed database"
+    );
+    Ok(())
+}
+fn moved_destination() -> Result<()> {
+    let f = Fixture::new("moved", |_| {})?;
+    let volume = f.volume.volume.id;
+    f.enqueue(&[f.entry("big", 1, 10)])?;
+    let mut s = f.store.lock().unwrap();
+    s.persist_mft(volume, 500, &[], true, false)?;
+    let job = s.claim(&[volume], 1)?.remove(0);
+    s.partial(job.id, 4096)?;
+    s.release(&[job])?;
+    ensure!(
+        s.status()?[0].partial_bytes == 4096,
+        "Partial copy recorded"
+    );
+    let journal = Journal {
+        id: 7,
+        first: 0,
+        next: 100,
+    };
+    let mut mapping = f.config.mappings[0].clone();
+    let same = s.ensure_volume(&mapping, "TEST-RUST", "NTFS", journal)?;
+    ensure!(
+        same.baseline == "complete" && same.cursor == 500 && s.status()?[0].partial_bytes == 4096,
+        "An unchanged destination keeps its progress"
+    );
+    mapping.remote = root_string(&f.root.join("elsewhere"));
+    let moved = s.ensure_volume(&mapping, "TEST-RUST", "NTFS", journal)?;
+    let status = s.status()?.remove(0);
+    ensure!(
+        moved.id == volume && moved.remote == mapping.remote && moved.cursor == 0,
+        "Same drive, new destination, scan from the start"
+    );
+    ensure!(
+        moved.baseline == "repair" && status.baseline_state == "repair",
+        "New destination needs a full scan"
+    );
+    ensure!(
+        status.partial_bytes == 0 && status.pending == 1,
+        "Partial copy at the old destination is not reused"
     );
     Ok(())
 }
@@ -659,7 +736,7 @@ fn paths() -> Result<()> {
     let f = Fixture::new("paths", |_| {})?;
     let names = [
         "CrossDevice/ignored",
-        "unicodé-文書.txt",
+        "unicodÃ©-æ–‡æ›¸.txt",
         "long/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb/cccccccccccccccccccccccccccccccccccccccccccccccccc/dddddddddddddddddddddddddddddddddddddddddddddddddd/payload",
     ];
     for name in names {
@@ -743,7 +820,7 @@ fn tray() -> Result<()> {
         budget.clone(),
         144,
     )?;
-    let tray = crate::tray::Tray::start(snapshot, traffic, budget)?;
+    let tray = crate::tray::Tray::start(snapshot, traffic, budget, None)?;
     drop(tray);
     Ok(())
 }
@@ -1180,6 +1257,10 @@ mod tests {
     #[test]
     fn queue_recovery_and_fairness() {
         queue().unwrap()
+    }
+    #[test]
+    fn changed_destination() {
+        moved_destination().unwrap()
     }
     #[test]
     fn journal_cooldown() {

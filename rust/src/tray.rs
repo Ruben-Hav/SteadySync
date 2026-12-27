@@ -1,9 +1,10 @@
-//! Native Win32 tray and read-only status panel; no webview or GUI framework.
+//! Native Win32 tray and status panel; no webview or GUI framework.
 use crate::{
     bandwidth::{Budget, MIB},
     model::Status,
     native::wide,
     rate::{RateHistory, Rates, Traffic},
+    settings::{self, Link},
 };
 use anyhow::{Result, anyhow, ensure};
 use std::{
@@ -18,7 +19,13 @@ use windows_sys::Win32::{
     Foundation::*,
     Graphics::{Dwm::DwmSetWindowAttribute, Gdi::*},
     System::LibraryLoader::GetModuleHandleW,
-    UI::{HiDpi::*, Shell::*, WindowsAndMessaging::*},
+    UI::{
+        Controls::WM_MOUSELEAVE,
+        HiDpi::*,
+        Input::KeyboardAndMouse::{TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent},
+        Shell::*,
+        WindowsAndMessaging::*,
+    },
 };
 const CALLBACK: u32 = WM_APP + 1;
 const STOP: u32 = WM_APP + 2;
@@ -39,25 +46,34 @@ struct Context {
     rates: Cell<Rates>,
     traffic: Arc<Traffic>,
     budget: Arc<Budget>,
+    symbols: Cell<HFONT>,
+    /// Shows the gear when there is a configuration to edit.
+    settings: Option<Link>,
+    gear_hover: Cell<bool>,
 }
 impl Tray {
     pub fn start(
         snapshot: Arc<Mutex<Vec<Status>>>,
         traffic: Arc<Traffic>,
         budget: Arc<Budget>,
+        settings: Option<Link>,
     ) -> Result<Self> {
         let (sender, receiver) = mpsc::sync_channel(1);
         let thread = thread::Builder::new()
             .name("steadysync-tray".into())
-            .stack_size(512 * 1024)
+            // Reserved, not used: the folder picker loads shell extensions into this thread.
+            .stack_size(2 * 1024 * 1024)
             .spawn(move || {
-                let result = unsafe { create(snapshot, traffic, budget) };
+                let result = unsafe { create(snapshot, traffic, budget, settings) };
                 match result {
                     Ok((window, context)) => {
                         let _ = sender.send(Ok(window as usize));
                         let mut message: MSG = unsafe { zeroed() };
                         // This thread owns every UI handle and the context for the entire message loop.
                         while unsafe { GetMessageW(&mut message, null_mut(), 0, 0) } > 0 {
+                            if settings::dialog_message(&message) {
+                                continue;
+                            }
                             unsafe {
                                 TranslateMessage(&message);
                                 DispatchMessageW(&message);
@@ -68,6 +84,7 @@ impl Tray {
                             DestroyIcon(context.icon);
                             DeleteObject(context.body.get());
                             DeleteObject(context.header.get());
+                            DeleteObject(context.symbols.get());
                         }
                     }
                     Err(e) => {
@@ -97,6 +114,7 @@ unsafe fn create(
     snapshot: Arc<Mutex<Vec<Status>>>,
     traffic: Arc<Traffic>,
     budget: Arc<Budget>,
+    settings: Option<Link>,
 ) -> Result<(HWND, Box<Context>)> {
     // DPI state and window classes are process-local; existing manifest settings take precedence.
     unsafe { SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
@@ -127,6 +145,9 @@ unsafe fn create(
         rates: Cell::new(Rates::default()),
         traffic,
         budget,
+        symbols: Cell::new(null_mut()),
+        settings,
+        gear_hover: Cell::new(false),
     });
     let window = unsafe {
         CreateWindowExW(
@@ -232,12 +253,38 @@ unsafe extern "system" fn procedure(
             unsafe { show_panel(context, window) };
             0
         }
+        WM_MOUSEMOVE | WM_MOUSELEAVE => {
+            let over = message == WM_MOUSEMOVE && unsafe { on_gear(window, lparam) };
+            if context.gear_hover.replace(over) != over {
+                unsafe { InvalidateRect(window, null(), 0) };
+            }
+            if over {
+                let mut track = TRACKMOUSEEVENT {
+                    cbSize: size_of::<TRACKMOUSEEVENT>() as u32,
+                    dwFlags: TME_LEAVE,
+                    hwndTrack: window,
+                    dwHoverTime: 0,
+                };
+                unsafe { TrackMouseEvent(&mut track) };
+            }
+            0
+        }
+        WM_LBUTTONUP => {
+            let link = context.settings.as_ref();
+            if let Some(link) = link.filter(|_| unsafe { on_gear(window, lparam) }) {
+                context.gear_hover.set(false);
+                unsafe { ShowWindow(window, SW_HIDE) };
+                settings::open(link);
+            }
+            0
+        }
         WM_ERASEBKGND => 1,
         WM_PAINT => {
             unsafe { paint(context, window) };
             0
         }
         STOP => {
+            settings::close();
             unsafe {
                 KillTimer(window, 1);
                 Shell_NotifyIconW(NIM_DELETE, &context.data.get());
@@ -291,49 +338,54 @@ unsafe fn fonts(context: &Context, dpi: u32) {
     if context.dpi.get() == dpi && !context.body.get().is_null() {
         return;
     }
-    unsafe {
-        DeleteObject(context.body.get());
-        DeleteObject(context.header.get())
-    };
-    let face = wide("Segoe UI");
-    let height = -((14 * dpi / 96) as i32);
-    context.body.set(unsafe {
-        CreateFontW(
-            height,
-            0,
-            0,
-            0,
-            400,
-            0,
-            0,
-            0,
-            DEFAULT_CHARSET as u32,
-            0,
-            0,
-            CLEARTYPE_QUALITY as u32,
-            0,
-            face.as_ptr(),
-        )
-    });
-    context.header.set(unsafe {
-        CreateFontW(
-            height,
-            0,
-            0,
-            0,
-            600,
-            0,
-            0,
-            0,
-            DEFAULT_CHARSET as u32,
-            0,
-            0,
-            CLEARTYPE_QUALITY as u32,
-            0,
-            face.as_ptr(),
-        )
-    });
+    for (font, face, size, weight) in [
+        (&context.body, "Segoe UI", 14, 400),
+        (&context.header, "Segoe UI", 14, 600),
+        (&context.symbols, "Segoe MDL2 Assets", 16, 400),
+    ] {
+        unsafe {
+            DeleteObject(font.get());
+            font.set(create_font(face, size, weight, dpi));
+        }
+    }
     context.dpi.set(dpi);
+}
+pub unsafe fn create_font(face: &str, size: i32, weight: i32, dpi: u32) -> HFONT {
+    unsafe {
+        CreateFontW(
+            -(size * dpi as i32 / 96),
+            0,
+            0,
+            0,
+            weight,
+            0,
+            0,
+            0,
+            DEFAULT_CHARSET as u32,
+            0,
+            0,
+            CLEARTYPE_QUALITY as u32,
+            0,
+            wide(face).as_ptr(),
+        )
+    }
+}
+/// The gear button in the panel's title bar.
+fn gear(right: i32, dpi: u32) -> RECT {
+    let scale = |n: i32| n * dpi as i32 / 96;
+    RECT {
+        left: right - scale(42),
+        top: scale(6),
+        right: right - scale(10),
+        bottom: scale(38),
+    }
+}
+unsafe fn on_gear(window: HWND, position: LPARAM) -> bool {
+    let mut rect: RECT = unsafe { zeroed() };
+    unsafe { GetClientRect(window, &mut rect) };
+    let area = gear(rect.right, unsafe { GetDpiForWindow(window) }.max(96));
+    let (x, y) = (position as i16 as i32, (position >> 16) as i16 as i32);
+    (area.left..area.right).contains(&x) && (area.top..area.bottom).contains(&y)
 }
 unsafe fn show_panel(context: &Context, window: HWND) {
     let mut anchor: RECT = unsafe { zeroed() };
@@ -387,7 +439,7 @@ unsafe fn show_panel(context: &Context, window: HWND) {
         InvalidateRect(window, null(), 0)
     };
 }
-unsafe fn fill(dc: HDC, rect: &RECT, color: u32) {
+pub unsafe fn fill(dc: HDC, rect: &RECT, color: u32) {
     let brush = unsafe { CreateSolidBrush(color) };
     unsafe {
         FillRect(dc, rect, brush);
@@ -397,7 +449,7 @@ unsafe fn fill(dc: HDC, rect: &RECT, color: u32) {
 unsafe fn text(dc: HDC, value: &str, mut rect: RECT, font: HFONT, color: u32) {
     unsafe { text_aligned(dc, value, &mut rect, font, color, DT_LEFT | DT_END_ELLIPSIS) };
 }
-unsafe fn text_aligned(
+pub unsafe fn text_aligned(
     dc: HDC,
     value: &str,
     rect: &mut RECT,
@@ -449,7 +501,7 @@ fn mapping_state(status: &Status) -> String {
         state.to_string()
     }
 }
-unsafe fn round_fill(dc: HDC, rect: RECT, radius: i32, color: u32) {
+pub unsafe fn round_fill(dc: HDC, rect: RECT, radius: i32, color: u32) {
     let region = unsafe {
         CreateRoundRectRgn(
             rect.left,
@@ -655,13 +707,32 @@ unsafe fn draw_panel(context: &Context, dc: HDC, rect: RECT, dpi: u32) {
             RECT {
                 left: scale(18),
                 top: 0,
-                right: rect.right - scale(14),
+                right: rect.right - scale(48),
                 bottom: scale(44),
             },
             context.header.get(),
             0x00f3f3f3,
         )
     };
+    if context.settings.is_some() {
+        let mut area = gear(rect.right, dpi);
+        let color = if context.gear_hover.get() {
+            unsafe { round_fill(dc, area, scale(8), 0x00404040) };
+            0x00ffffff
+        } else {
+            0x00cecece
+        };
+        unsafe {
+            text_aligned(
+                dc,
+                "\u{E713}",
+                &mut area,
+                context.symbols.get(),
+                color,
+                DT_CENTER,
+            )
+        };
+    }
     let statuses = context.snapshot.lock().unwrap().clone();
     let copied = statuses.iter().map(|s| s.copied_bytes).sum::<i64>();
     let rates = context.rates.get();
@@ -825,6 +896,12 @@ pub fn render_preview_at(
         rates: Cell::new(rates),
         traffic: Arc::new(Traffic::default()),
         budget,
+        symbols: Cell::new(null_mut()),
+        settings: Some(Link {
+            config: Default::default(),
+            apply: Arc::new(|| {}),
+        }),
+        gear_hover: Cell::new(false),
     };
     let result = (|| -> Result<()> {
         unsafe {
@@ -866,7 +943,8 @@ pub fn render_preview_at(
         DeleteObject(bitmap);
         DeleteDC(dc);
         DeleteObject(context.body.get());
-        DeleteObject(context.header.get())
+        DeleteObject(context.header.get());
+        DeleteObject(context.symbols.get())
     };
     result
 }
@@ -877,7 +955,7 @@ fn bytes_text(bytes: i64) -> String {
         format!("{:.1} MiB", bytes as f64 / 1048576.0)
     }
 }
-unsafe fn make_icon() -> Result<HICON> {
+pub unsafe fn make_icon() -> Result<HICON> {
     let mut info: BITMAPINFO = unsafe { zeroed() };
     info.bmiHeader = BITMAPINFOHEADER {
         biSize: size_of::<BITMAPINFOHEADER>() as u32,

@@ -147,6 +147,15 @@ pub fn backup_privilege() -> Result<()> {
     Ok(())
 }
 
+const NEW_JOURNAL_BYTES: u64 = 64 * 1024 * 1024;
+/// Maximum size to request, or None when the existing journal is already large enough.
+fn journal_size(existing: Option<u64>, minimum: u64) -> Option<u64> {
+    match existing {
+        None => Some(minimum.max(NEW_JOURNAL_BYTES)),
+        Some(maximum) => (maximum < minimum).then_some(minimum),
+    }
+}
+
 pub struct NtfsVolume {
     pub root: String,
     pub serial: String,
@@ -214,28 +223,51 @@ impl NtfsVolume {
             self_ids: Default::default(),
         })
     }
-    pub fn query(&self) -> Result<Journal> {
+    fn journal_data(&self) -> Result<[u8; 80]> {
         let mut b = [0u8; 80];
         let n = control(&self.device, FSCTL_QUERY_USN_JOURNAL, &[], &mut b)?;
         ensure!(n >= 56, "Truncated USN journal information");
+        Ok(b)
+    }
+    pub fn query(&self) -> Result<Journal> {
+        let b = self.journal_data()?;
         Ok(Journal {
             id: u64_at(&b, 0),
             first: i64_at(&b, 8),
             next: i64_at(&b, 16),
         })
     }
-    pub fn ensure_journal(&self) -> Result<Journal> {
+    pub fn journal_maximum(&self) -> Result<u64> {
+        Ok(u64_at(&self.journal_data()?, 40))
+    }
+    /// Creates the journal, or raises the limits of an existing one without losing records.
+    fn set_journal_size(&self, maximum: u64) -> Result<()> {
+        let mut data = [0u8; 16];
+        data[..8].copy_from_slice(&maximum.to_le_bytes());
+        data[8..].copy_from_slice(&(maximum / 8).to_le_bytes());
+        control(&self.device, FSCTL_CREATE_USN_JOURNAL, &data, &mut [])?;
+        Ok(())
+    }
+    pub fn ensure_journal(&self, minimum: u64) -> Result<Journal> {
         match self.query() {
             Ok(j) => Ok(j),
             Err(e) if os_error(&e) == Some(1179) => {
-                let mut data = Vec::with_capacity(16);
-                data.extend_from_slice(&(64u64 * 1024 * 1024).to_le_bytes());
-                data.extend_from_slice(&(8u64 * 1024 * 1024).to_le_bytes());
-                control(&self.device, FSCTL_CREATE_USN_JOURNAL, &data, &mut [])?;
+                self.set_journal_size(journal_size(None, minimum).unwrap_or(NEW_JOURNAL_BYTES))?;
                 self.query()
             }
             Err(e) => Err(e),
         }
+    }
+    /// Returns the old and new maximum when the journal was too small and has been enlarged.
+    pub fn enlarge_journal(&self, minimum: u64) -> Result<Option<(u64, u64)>> {
+        let before = self.journal_maximum()?;
+        let Some(wanted) = journal_size(Some(before), minimum) else {
+            return Ok(None);
+        };
+        self.set_journal_size(wanted)?;
+        let after = self.journal_maximum()?;
+        ensure!(after >= wanted, "Windows kept the journal at {after} bytes");
+        Ok(Some((before, after)))
     }
     pub fn mft(&mut self, cursor: u64) -> Result<(u64, Vec<Entry>, bool)> {
         let mut input = [0u8; 24];
@@ -627,4 +659,45 @@ fn u64_at(b: &[u8], o: usize) -> u64 {
 }
 fn i64_at(b: &[u8], o: usize) -> i64 {
     i64::from_le_bytes(b[o..o + 8].try_into().unwrap())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    const MIB: u64 = 1024 * 1024;
+    #[test]
+    fn journal_only_grows() {
+        assert_eq!(journal_size(None, 0), Some(64 * MIB));
+        assert_eq!(journal_size(None, 512 * MIB), Some(512 * MIB));
+        assert_eq!(journal_size(Some(32 * MIB), 0), None);
+        assert_eq!(journal_size(Some(32 * MIB), 512 * MIB), Some(512 * MIB));
+        assert_eq!(journal_size(Some(512 * MIB), 512 * MIB), None);
+        assert_eq!(journal_size(Some(1024 * MIB), 512 * MIB), None);
+    }
+    /// Changes the journal of the drive named in STEADYSYNC_JOURNAL_TEST_DRIVE, such as `T:`.
+    #[test]
+    #[ignore = "Requires administrator rights and a disposable NTFS drive"]
+    fn journal_enlarges_on_real_drive() {
+        let drive = std::env::var("STEADYSYNC_JOURNAL_TEST_DRIVE").expect("disposable drive");
+        let system = std::env::var("SystemDrive").unwrap();
+        assert!(
+            !drive.eq_ignore_ascii_case(&system),
+            "Not on the Windows drive"
+        );
+        let volume = NtfsVolume::open(&format!("{drive}\\")).unwrap();
+        let before = volume.ensure_journal(0).unwrap();
+        let old = volume.journal_maximum().unwrap();
+        let wanted = old + 64 * MIB;
+        std::fs::write(format!("{drive}\\steadysync-journal-test.txt"), "x").unwrap();
+        let (from, to) = volume.enlarge_journal(wanted).unwrap().unwrap();
+        assert_eq!(from, old);
+        assert!(to >= wanted);
+        let after = volume.query().unwrap();
+        assert_eq!(after.id, before.id, "Journal was replaced");
+        assert_eq!(after.first, before.first, "Records were dropped");
+        assert!(after.next > before.next);
+        assert_eq!(volume.enlarge_journal(wanted).unwrap(), None);
+        assert_eq!(volume.enlarge_journal(0).unwrap(), None);
+        assert_eq!(volume.journal_maximum().unwrap(), to);
+    }
 }

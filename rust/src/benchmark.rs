@@ -127,6 +127,7 @@ pub fn run(files: usize, size: usize, rate: f64, file_limit: u32, tray: bool) ->
             snapshot.clone(),
             traffic.clone(),
             budget.clone(),
+            None,
         )?)
     } else {
         None

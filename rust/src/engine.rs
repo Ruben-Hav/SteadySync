@@ -268,9 +268,21 @@ impl Drop for Workers {
 struct Runtime {
     ntfs: NtfsVolume,
     volume: Volume,
+    journal_minimum: u64,
     next_journal: Instant,
     next_baseline: Instant,
     paused: bool,
+}
+/// The database also remembers drives that were removed from the configuration.
+fn configured(store: &SharedStore, config: &Config) -> Result<Vec<Status>> {
+    let mut statuses = store.lock().unwrap().status()?;
+    statuses.retain(|s| {
+        config
+            .mappings
+            .iter()
+            .any(|m| m.local.eq_ignore_ascii_case(&s.local_root))
+    });
+    Ok(statuses)
 }
 pub fn run(
     config: Arc<Config>,
@@ -288,7 +300,25 @@ pub fn run(
     let mut volumes = Vec::new();
     for mapping in &config.mappings {
         let mut ntfs = NtfsVolume::open(&mapping.local)?;
-        let journal = ntfs.ensure_journal()?;
+        let journal_minimum = mapping.journal_minimum();
+        let journal = ntfs.ensure_journal(journal_minimum)?;
+        // A small journal can be overwritten before it is read, which forces a full repair scan.
+        match ntfs.enlarge_journal(journal_minimum) {
+            Ok(Some((before, after))) => log.write(
+                "INFO",
+                &format!(
+                    "Change journal on {} enlarged from {} to {} MiB",
+                    ntfs.root,
+                    before >> 20,
+                    after >> 20
+                ),
+            ),
+            Ok(None) => {}
+            Err(e) => log.write(
+                "WARN",
+                &format!("Change journal on {} not enlarged: {e:#}", ntfs.root),
+            ),
+        }
         let mut volume = store.lock().unwrap().ensure_volume(
             mapping,
             &ntfs.serial,
@@ -336,12 +366,13 @@ pub fn run(
         volumes.push(Runtime {
             ntfs,
             volume,
+            journal_minimum,
             next_journal: Instant::now(),
             next_baseline: Instant::now(),
             paused: false,
         });
     }
-    *snapshot.lock().unwrap() = store.lock().unwrap().status()?;
+    *snapshot.lock().unwrap() = configured(&store, &config)?;
     if once {
         let copier = Copier::new(config.clone(), store.clone(), log.clone());
         let mut buffer = vec![0u8; BUFFER_SIZE];
@@ -389,7 +420,7 @@ pub fn run(
             store.lock().unwrap().flush(false)?;
             workers.schedule()?;
             if Instant::now() >= status_at {
-                let statuses = store.lock().unwrap().status()?;
+                let statuses = configured(&store, &config)?;
                 if Instant::now() >= summary_at {
                     for s in &statuses {
                         log.write("INFO",&format!("STATUS {} baseline={} pending={} retry={} copied={} journal_gap={}",s.local_root,s.baseline_state,s.pending,s.retrying,s.copied_files,s.journal_gap));
@@ -419,7 +450,7 @@ pub fn run(
         Ok(())
     })();
     let shutdown = workers.shutdown();
-    *snapshot.lock().unwrap() = store.lock().unwrap().status()?;
+    *snapshot.lock().unwrap() = configured(&store, &config)?;
     result.and(shutdown)
 }
 fn discover(runtime: &mut Runtime, config: &Config, store: &SharedStore, log: &Log) -> Result<()> {
@@ -427,7 +458,7 @@ fn discover(runtime: &mut Runtime, config: &Config, store: &SharedStore, log: &L
         runtime.next_journal =
             Instant::now() + Duration::from_millis(config.settings.journal_poll_milliseconds);
         let attempt = (|| -> Result<()> {
-            let current = runtime.ntfs.ensure_journal()?;
+            let current = runtime.ntfs.ensure_journal(runtime.journal_minimum)?;
             if runtime.volume.journal != current.id
                 || runtime.volume.next_usn < current.first
                 || runtime.volume.next_usn > current.next

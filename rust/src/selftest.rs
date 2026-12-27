@@ -11,7 +11,6 @@ use crate::{
 use anyhow::{Context, Result, ensure};
 use sha2::{Digest, Sha256};
 use std::{
-    collections::HashSet,
     fs::{self, File, OpenOptions},
     io::{Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
@@ -87,7 +86,7 @@ impl Fixture {
         let config = Arc::new(Config {
             settings,
             mappings: vec![mapping.clone()],
-            ignored: HashSet::from(["crossdevice".into()]),
+            ignored: crate::config::ignored_folders(vec!["CrossDevice".into()]),
         });
         let mut store = Store::open(&config.settings.state_file, &config.settings)?;
         let volume = store.ensure_volume(
@@ -211,6 +210,10 @@ fn configuration() -> Result<()> {
     ensure!(
         loaded.ignored.contains("crossdevice"),
         "Case-insensitive ignore configuration"
+    );
+    ensure!(
+        loaded.ignored.contains("neardiskcache"),
+        "NearDisk's cache is skipped without being in the configuration"
     );
     fs::write(
         &path,
@@ -736,6 +739,9 @@ fn paths() -> Result<()> {
     let f = Fixture::new("paths", |_| {})?;
     let names = [
         "CrossDevice/ignored",
+        "AppData/NearDisk/NearDiskCache/index.db",
+        "AppData/NearDisk/neardiskcache/files/1",
+        "AppData/NearDisk/config.toml",
         "unicodÃ©-æ–‡æ›¸.txt",
         "long/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb/cccccccccccccccccccccccccccccccccccccccccccccccccc/dddddddddddddddddddddddddddddddddddddddddddddddddd/payload",
     ];
@@ -755,7 +761,13 @@ fn paths() -> Result<()> {
         !f.root.join("destination/CrossDevice").exists(),
         "Excluded directory copied"
     );
-    for name in &names[1..] {
+    ensure!(
+        !f.root
+            .join("destination/AppData/NearDisk/NearDiskCache")
+            .exists(),
+        "NearDisk's cache copied"
+    );
+    for name in &names[3..] {
         ensure!(
             fs::read(f.root.join("destination").join(name))? == b"source",
             "Unicode or long path failed"

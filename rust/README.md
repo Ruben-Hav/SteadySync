@@ -19,7 +19,7 @@ From the repository root:
 .\rust\build.ps1 -Test -InteractiveTests
 ```
 
-The current package is staged in `artifacts/releases/2.4.0-rust/`. Unit tests can run
+The current package is staged in `artifacts/releases/2.5.0-rust/`. Unit tests can run
 without administrator rights. The interactive tests briefly create a native
 tray icon and require Explorer in the current desktop session.
 
@@ -91,6 +91,16 @@ and state files. Other keys and comments in `config.toml` are kept, and the prev
 file stays next to it as `config.toml.bak`. Saving restarts the engine inside the
 running process. If it cannot start with the new settings, it goes back to the
 previous file and says why.
+
+The folder `NearDiskCache` is always skipped, without being in the list. NearDisk keeps
+its index there, and copies of files that are on the NAS already.
+
+## Together with NearDisk
+
+While NearDisk 0.6.0 or later runs, its icon is the only one: its panel shows a card
+with SteadySync's state, and a click on that opens the panel described here. Without
+NearDisk, or once it stops, SteadySync's own icon is back within a few seconds. Both
+stay separate programs, so a problem in one does not stop the other.
 
 Defaults are 8 copy workers, 250 files/s, 10 MiB/s (only used when
 `adaptive_bandwidth` is off), `%APPDATA%\SteadySync\sync.log` and

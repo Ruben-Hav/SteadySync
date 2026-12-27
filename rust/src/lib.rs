@@ -7,6 +7,7 @@ mod form;
 mod log;
 mod model;
 mod native;
+mod neardisk;
 mod network;
 mod rate;
 mod selftest;
@@ -387,7 +388,7 @@ fn validate_args(args: &[String]) -> Result<()> {
 }
 fn help() {
     println!(
-        r#"SteadySync Rust 2.4.0 - bounded-memory, eventually consistent NTFS-to-NAS backup
+        r#"SteadySync Rust 2.5.0 - bounded-memory, eventually consistent NTFS-to-NAS backup
 
   steadysync-rust.exe [--config <path>] [--once | --background | --minimized]
   steadysync-rust.exe [--config <path>] --settings

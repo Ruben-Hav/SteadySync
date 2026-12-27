@@ -118,6 +118,17 @@ pub struct Config {
     pub mappings: Vec<Mapping>,
     pub ignored: HashSet<String>,
 }
+/// Folders that are never backed up, wherever they are. NearDisk keeps its index and copies of
+/// files in this one, and those files are on the NAS already.
+const ALWAYS_IGNORED: [&str; 1] = ["NearDiskCache"];
+/// Every folder name to skip: these ones and the ones that are always skipped.
+pub fn ignored_folders(names: Vec<String>) -> HashSet<String> {
+    names
+        .into_iter()
+        .chain(ALWAYS_IGNORED.map(String::from))
+        .map(|name| name.to_lowercase())
+        .collect()
+}
 impl Config {
     pub fn load(path: &Path) -> Result<Self> {
         let text = std::fs::read_to_string(path).context("Read configuration")?;
@@ -173,12 +184,7 @@ impl Config {
         Ok(Self {
             settings: doc.settings,
             mappings: doc.mappings,
-            ignored: doc
-                .ignore
-                .directories
-                .into_iter()
-                .map(|s| s.to_lowercase())
-                .collect(),
+            ignored: ignored_folders(doc.ignore.directories),
         })
     }
 }

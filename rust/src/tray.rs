@@ -3,6 +3,7 @@ use crate::{
     bandwidth::{Budget, MIB},
     model::Status,
     native::wide,
+    neardisk::{self, Card, Row},
     rate::{RateHistory, Rates, Traffic},
     settings::{self, Link},
 };
@@ -39,6 +40,12 @@ struct Context {
     icon: HICON,
     data: Cell<NOTIFYICONDATAW>,
     taskbar: u32,
+    /// Whether Windows has the icon. It does not while NearDisk shows the status in its own.
+    added: Cell<bool>,
+    /// The message for a click on the status in NearDisk's panel.
+    open: Cell<u32>,
+    /// Where NearDisk's panel was, when a click in there opened this one.
+    corner: Cell<Option<POINT>>,
     body: Cell<HFONT>,
     header: Cell<HFONT>,
     dpi: Cell<u32>,
@@ -138,6 +145,9 @@ unsafe fn create(
         icon,
         data: Cell::new(unsafe { zeroed() }),
         taskbar: unsafe { RegisterWindowMessageW(wide("TaskbarCreated").as_ptr()) },
+        added: Cell::new(false),
+        open: Cell::new(0),
+        corner: Cell::new(None),
         body: Cell::new(null_mut()),
         header: Cell::new(null_mut()),
         dpi: Cell::new(0),
@@ -176,19 +186,11 @@ unsafe fn create(
     data.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP | NIF_SHOWTIP;
     data.uCallbackMessage = CALLBACK;
     data.hIcon = icon;
-    context.data.set(data);
-    unsafe { refresh(&context, window) };
-    if unsafe { Shell_NotifyIconW(NIM_ADD, &context.data.get()) } == 0 {
-        unsafe {
-            DestroyWindow(window);
-            DestroyIcon(icon)
-        };
-        return Err(anyhow!("Unable to add notification-area icon"));
-    }
-    let mut data = context.data.get();
     data.Anonymous.uVersion = NOTIFYICON_VERSION_4;
     context.data.set(data);
-    unsafe { Shell_NotifyIconW(NIM_SETVERSION, &context.data.get()) };
+    context.open.set(neardisk::open_message(window));
+    // The timer tries again when there is no taskbar yet; the backup does not depend on an icon.
+    unsafe { refresh(&context, window) };
     if unsafe { SetTimer(window, 1, 2000, None) } == 0 {
         unsafe {
             Shell_NotifyIconW(NIM_DELETE, &context.data.get());
@@ -227,7 +229,7 @@ unsafe extern "system" fn procedure(
                 if unsafe { IsWindowVisible(window) } != 0 {
                     unsafe { ShowWindow(window, SW_HIDE) };
                 } else {
-                    unsafe { show_panel(context, window) };
+                    unsafe { show_panel(context, window, None) };
                 }
             }
             0
@@ -250,7 +252,7 @@ unsafe extern "system" fn procedure(
         }
         WM_DPICHANGED => {
             context.dpi.set(0);
-            unsafe { show_panel(context, window) };
+            unsafe { show_panel(context, window, context.corner.get()) };
             0
         }
         WM_MOUSEMOVE | WM_MOUSELEAVE => {
@@ -297,10 +299,16 @@ unsafe extern "system" fn procedure(
             0
         }
         _ if message == context.taskbar => {
-            unsafe {
-                Shell_NotifyIconW(NIM_ADD, &context.data.get());
-                Shell_NotifyIconW(NIM_SETVERSION, &context.data.get())
+            context.added.set(false);
+            unsafe { refresh(context, window) };
+            0
+        }
+        _ if message == context.open.get() => {
+            let corner = POINT {
+                x: lparam as i16 as i32,
+                y: (lparam >> 16) as i16 as i32,
             };
+            unsafe { show_panel(context, window, Some(corner)) };
             0
         }
         _ => unsafe { DefWindowProcW(window, message, wparam, lparam) },
@@ -329,9 +337,75 @@ unsafe fn refresh(context: &Context, window: HWND) {
         *to = from;
     }
     context.data.set(data);
-    unsafe { Shell_NotifyIconW(NIM_MODIFY, &context.data.get()) };
+    let elsewhere = neardisk::show(window, &card(&statuses, rates.current.bytes));
+    unsafe { update_icon(context, elsewhere) };
     if unsafe { IsWindowVisible(window) } != 0 {
         unsafe { InvalidateRect(window, null(), 0) };
+    }
+}
+/// Shows the icon, unless the status is in NearDisk's.
+unsafe fn update_icon(context: &Context, elsewhere: bool) {
+    let data = context.data.get();
+    unsafe {
+        if elsewhere {
+            if context.added.replace(false) {
+                Shell_NotifyIconW(NIM_DELETE, &data);
+            }
+        } else if context.added.get() {
+            Shell_NotifyIconW(NIM_MODIFY, &data);
+        } else if Shell_NotifyIconW(NIM_ADD, &data) != 0 {
+            context.added.set(true);
+            Shell_NotifyIconW(NIM_SETVERSION, &data);
+        }
+    }
+}
+/// The status in a few lines, for NearDisk's panel.
+fn card(statuses: &[Status], bytes_per_second: f64) -> Card {
+    /// More drives than this do not fit there; they are in the panel behind it.
+    const DRIVES: usize = 5;
+    // What takes longest says most about the whole.
+    let state = [
+        "Initial scan",
+        "Repair scan",
+        "Repair pending",
+        "Syncing",
+        "Waiting",
+        "Up to date",
+    ]
+    .into_iter()
+    .find(|state| statuses.iter().any(|s| mapping_state(s).starts_with(state)))
+    .unwrap_or("Starting");
+    let queued = |s: &Status| s.pending + s.retrying;
+    let total = statuses.iter().map(queued).sum::<i64>();
+    let mut rows = statuses
+        .iter()
+        .take(DRIVES)
+        .map(|s| Row {
+            left: format!(
+                "{} {} queued",
+                s.local_root.trim_end_matches(['\\', '/']),
+                count_text(queued(s))
+            ),
+            right: match s.failed {
+                0 => mapping_state(s),
+                failed => format!("{} · {} failed", mapping_state(s), count_text(failed)),
+            },
+            warning: s.failed > 0,
+        })
+        .collect::<Vec<_>>();
+    rows.push(Row {
+        left: format!("{:.2} MiB/s", bytes_per_second / MIB),
+        right: match statuses.len().saturating_sub(DRIVES) {
+            0 => String::new(),
+            more => format!("and {more} more"),
+        },
+        warning: false,
+    });
+    Card {
+        title: "SteadySync".into(),
+        state: state.into(),
+        tip: format!("SteadySync · {} queued", count_text(total)),
+        rows,
     }
 }
 unsafe fn fonts(context: &Context, dpi: u32) {
@@ -387,7 +461,9 @@ unsafe fn on_gear(window: HWND, position: LPARAM) -> bool {
     let (x, y) = (position as i16 as i32, (position >> 16) as i16 as i32);
     (area.left..area.right).contains(&x) && (area.top..area.bottom).contains(&y)
 }
-unsafe fn show_panel(context: &Context, window: HWND) {
+/// Opens the panel at the icon, or with its lower right corner at `corner`.
+unsafe fn show_panel(context: &Context, window: HWND, corner: Option<POINT>) {
+    context.corner.set(corner);
     let mut anchor: RECT = unsafe { zeroed() };
     let id = NOTIFYICONIDENTIFIER {
         cbSize: size_of::<NOTIFYICONIDENTIFIER>() as u32,
@@ -403,6 +479,15 @@ unsafe fn show_panel(context: &Context, window: HWND) {
             right: cursor.x,
             top: cursor.y,
             bottom: cursor.y,
+        };
+    }
+    if let Some(corner) = corner {
+        anchor = RECT {
+            left: corner.x,
+            right: corner.x,
+            // It normally stays this far above the icon.
+            top: corner.y + 8,
+            bottom: corner.y,
         };
     }
     let point = POINT {
@@ -889,6 +974,9 @@ pub fn render_preview_at(
         icon: null_mut(),
         data: Cell::new(unsafe { zeroed() }),
         taskbar: 0,
+        added: Cell::new(false),
+        open: Cell::new(0),
+        corner: Cell::new(None),
         body: Cell::new(null_mut()),
         header: Cell::new(null_mut()),
         dpi: Cell::new(0),
@@ -1050,4 +1138,43 @@ fn distance_to_segment(x: f64, y: f64, first: (f64, f64), second: (f64, f64)) ->
     let nearest_x = first.0 + projection * segment_x;
     let nearest_y = first.1 + projection * segment_y;
     ((x - nearest_x).powi(2) + (y - nearest_y).powi(2)).sqrt()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn card_for_neardisk() {
+        let drive = |root: &str, state: &str, pending, failed| Status {
+            local_root: root.into(),
+            baseline_state: state.into(),
+            pending,
+            failed,
+            ..Status::default()
+        };
+        let both = [
+            drive("C:\\", "repair", 12_345, 3),
+            drive("D:\\", "complete", 0, 0),
+        ];
+        let shown = card(&both, 2.5 * MIB);
+        assert_eq!(shown.state, "Repair scan");
+        assert_eq!(shown.tip, "SteadySync · 12,345 queued");
+        let rows = shown
+            .rows
+            .iter()
+            .map(|r| (r.left.as_str(), r.right.as_str(), r.warning))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            rows,
+            [
+                ("C: 12,345 queued", "Repair scan · 3 failed", true),
+                ("D: 0 queued", "Up to date", false),
+                ("2.50 MiB/s", "", false),
+            ]
+        );
+        assert_eq!(card(&both[1..], 0.0).state, "Up to date");
+        assert_eq!(card(&[], 0.0).state, "Starting");
+        let many = vec![both[1].clone(); 7];
+        assert_eq!(card(&many, 0.0).rows.last().unwrap().right, "and 2 more");
+    }
 }

@@ -24,16 +24,32 @@ pub fn wide(value: impl AsRef<std::ffi::OsStr>) -> Vec<u16> {
     value.as_ref().encode_wide().chain(Some(0)).collect()
 }
 fn wide_path(path: &Path) -> Vec<u16> {
-    let text = path.to_string_lossy().replace('/', "\\");
-    if text.starts_with("\\\\?\\") || text.starts_with("\\\\.\\") {
-        wide(text)
-    } else if let Some(unc) = text.strip_prefix("\\\\") {
-        wide(format!("\\\\?\\UNC\\{unc}"))
-    } else if path.is_absolute() {
-        wide(format!("\\\\?\\{text}"))
-    } else {
-        wide(text)
+    // Windows allows names that are not valid Unicode. As a string they would change.
+    let mut text = wide(path);
+    for c in &mut text {
+        if *c == u16::from(b'/') {
+            *c = u16::from(b'\\');
+        }
     }
+    let starts = |prefix: &str| {
+        text.iter()
+            .copied()
+            .zip(prefix.encode_utf16())
+            .all(|(a, b)| a == b)
+    };
+    let (prefix, rest) = if starts("\\\\?\\") || starts("\\\\.\\") {
+        ("", 0)
+    } else if starts("\\\\") {
+        ("\\\\?\\UNC\\", 2)
+    } else if path.is_absolute() {
+        ("\\\\?\\", 0)
+    } else {
+        ("", 0)
+    };
+    prefix
+        .encode_utf16()
+        .chain(text[rest..].iter().copied())
+        .collect()
 }
 pub fn full_path(path: &Path) -> Result<PathBuf> {
     let input = wide(path);

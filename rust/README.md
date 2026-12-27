@@ -51,7 +51,8 @@ Each drive has a `[[mappings]]` entry with `local` and `remote`. There, `journal
 - **Copying:** a file is written under a temporary name and only replaces the old copy once it is complete. If the file changes in the meantime, the old copy stays and it is tried again later.
 - **Restarting:** progress is stored after the data is on the NAS, so an interrupted large file continues from there.
 - **Memory:** the list of files is in SQLite and not in memory.
-- **Never copied:** links, permissions, alternate data streams, `$RECYCLE.BIN`, and `NearDiskCache`, where NearDisk keeps copies of files that are on the NAS already.
+- **Refused files:** Windows refuses a file while it is being deleted or replaced. It is tried again for a few minutes, and then once a day and at every start. Only in between does it count as failed.
+- **Never copied:** links, permissions, alternate data streams, `$RECYCLE.BIN`, `$Extend`, where Windows keeps its own data, and `NearDiskCache`, where NearDisk keeps copies of files that are on the NAS already.
 
 ## Network speed
 

@@ -27,7 +27,7 @@ To update, run the new setup file. To uninstall, use **Settings > Apps** in Wind
 - To restore something, copy it back from the network folder.
 - Each file has one copy: the newest. Older versions are not kept, so a file you damage is damaged in the backup soon after.
 - Nothing is ever deleted from the backup. Files you delete, rename or move stay there under their old name too. That is why the Recycle Bin is skipped.
-- Files that a program keeps locked are skipped until they change again. Some lag is normal.
+- Files that a program keeps locked are skipped until they change again. Files that Windows refuses to open are tried again every day. Some lag is normal.
 - It is not a disk image: you can't start Windows from it. Permissions, links and alternate data streams are not copied.
 - Because permissions are not copied, anyone who can open the network folder can read everything in it. Give only yourself access.
 - On the Windows drive, SteadySync enlarges the list that Windows keeps of changes to 512 MB, so that it can still catch up after falling behind.

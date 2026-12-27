@@ -120,8 +120,9 @@ pub struct Config {
 }
 /// Folders that are never backed up, wherever they are. NearDisk keeps its index and copies of
 /// files in the first one, and those files are on the NAS already. What is in the Recycle Bin is
-/// still in the backup at its old place, so deleting a folder must not copy it all again.
-const ALWAYS_IGNORED: [&str; 2] = ["NearDiskCache", "$RECYCLE.BIN"];
+/// still in the backup at its old place, so deleting a folder must not copy it all again. Windows
+/// keeps its own data in the last one, and deleted files that a program still has open.
+const ALWAYS_IGNORED: [&str; 3] = ["NearDiskCache", "$RECYCLE.BIN", "$Extend"];
 /// Every folder name to skip: these ones and the ones that are always skipped.
 pub fn ignored_folders(names: Vec<String>) -> HashSet<String> {
     names

@@ -149,7 +149,7 @@ impl Fixture {
 }
 type Scenario = (&'static str, fn() -> Result<()>);
 pub fn run() -> Result<()> {
-    let scenarios: [Scenario; 20] = [
+    let scenarios: [Scenario; 22] = [
         ("configuration / path boundaries", configuration),
         ("2.0 migration / durable claims / counters", migration),
         ("journal handoff / rollback / fairness", queue),
@@ -161,7 +161,9 @@ pub fn run() -> Result<()> {
         ("changing source preserves previous backup", changing),
         ("cancelled copy resumes durable prefix", cancellation),
         ("locked / missing files and destination failures", failures),
+        ("refused files are tried again", refused),
         ("source exclusions / Unicode / long paths", paths),
+        ("names that are not valid Unicode", broken_names),
         ("native file-ID copy / reparse exclusion", identities),
         ("contents of moved folders", moved_folder),
         ("copy turns / restart / replacement cleanup", copy_turns),
@@ -768,14 +770,161 @@ fn failures() -> Result<()> {
     );
     Ok(())
 }
+/// Windows refuses to open a file while it is being deleted or replaced.
+fn refused() -> Result<()> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::*;
+    let f = Fixture::new("refused", |_| {})?;
+    let id = f.volume.volume.id;
+    f.file("file", b"new")?;
+    fs::write(f.root.join("destination/file"), b"older")?;
+    let file = native::open(&f.root.join("source/file"), DELETE, 0)?;
+    let delete = |yes: bool| -> Result<()> {
+        let info = FILE_DISPOSITION_INFO { DeleteFile: yes };
+        let done = unsafe {
+            SetFileInformationByHandle(
+                file.as_raw_handle(),
+                FileDispositionInfo,
+                (&raw const info).cast(),
+                std::mem::size_of_val(&info) as u32,
+            )
+        };
+        ensure!(done != 0, "Mark a file as deleted");
+        Ok(())
+    };
+    let attempt = || -> Result<Status> {
+        rusqlite::Connection::open(&f.config.settings.state_file)?.execute(
+            "UPDATE jobs SET next_attempt_utc='' WHERE state='retry'",
+            [],
+        )?;
+        let job = f.claim()?;
+        f.copier().process(
+            &f.volume,
+            &job,
+            &mut vec![0; BUFFER_SIZE],
+            &AtomicBool::new(false),
+        )?;
+        let mut store = f.store.lock().unwrap();
+        store.flush(true)?;
+        Ok(store.status()?.remove(0))
+    };
+
+    // Refused for a moment.
+    delete(true)?;
+    f.enqueue(&[f.entry("file", 1, 100)])?;
+    let status = attempt()?;
+    ensure!(
+        (status.retrying, status.failed) == (1, 0),
+        "Gave up on a file that was refused once"
+    );
+    delete(false)?;
+    let status = attempt()?;
+    ensure!(
+        (status.retrying, status.failed, status.copied_files) == (0, 0, 1)
+            && fs::read(f.root.join("destination/file"))? == b"new",
+        "A file that was refused for a moment is not in the backup"
+    );
+
+    // Refused for longer, until it is gone.
+    delete(true)?;
+    f.enqueue(&[f.entry("file", 2, 100)])?;
+    let mut attempts = 1;
+    while attempt()?.failed == 0 {
+        attempts += 1;
+        ensure!(attempts < 20, "A refused file never counts as failed");
+    }
+    ensure!(attempts == 6, "Failed after {attempts} attempts");
+    // The full scan finds the same file again, and later it changes.
+    f.enqueue(&[f.entry("file", 2, 10)])?;
+    ensure!(
+        f.store.lock().unwrap().status()?[0].failed == 1,
+        "The full scan changed a failed file"
+    );
+    f.enqueue(&[f.entry("file", 3, 100)])?;
+    let status = attempt()?;
+    ensure!(
+        (status.retrying, status.failed) == (1, 0),
+        "A change must give a failed file all its attempts again"
+    );
+    while attempt()?.failed == 0 {}
+    let waiting = |seconds| -> Result<(usize, i64)> {
+        let mut store = f.store.lock().unwrap();
+        Ok((store.retry_failed(seconds)?, store.active_count(id)?))
+    };
+    ensure!(waiting(60)? == (0, 0), "Failed files are tried too soon");
+    ensure!(waiting(0)? == (1, 1), "Failed files are not tried again");
+    ensure!(
+        attempt()?.failed == 1,
+        "A file that is still refused must count as failed at once"
+    );
+    // Starting again does the same.
+    let started = Store::open(&f.config.settings.state_file, &f.config.settings)?.status()?;
+    ensure!(
+        (started[0].pending, started[0].failed) == (1, 0),
+        "Failed files are not tried again at the start"
+    );
+    drop(file);
+    let status = attempt()?;
+    ensure!(
+        (status.pending, status.retrying, status.failed) == (0, 0, 0),
+        "A deleted file still counts as failed"
+    );
+    Ok(())
+}
+/// Windows allows half of a character that needs two. A NAS doesn't, so the backup has a \u{fffd}.
+fn broken_names() -> Result<()> {
+    use std::os::windows::ffi::OsStringExt;
+    use windows_sys::Win32::{Foundation::GENERIC_READ, Storage::FileSystem::*};
+    let f = Fixture::new("broken-names", |_| {})?;
+    let id = f.volume.volume.id;
+    let source = f.root.join("source");
+    let name = |half: u16, end: &str| {
+        let text = "name ".encode_utf16().chain([half]);
+        PathBuf::from(std::ffi::OsString::from_wide(
+            &text.chain(end.encode_utf16()).collect::<Vec<_>>(),
+        ))
+    };
+    let folder = source.join(name(0xd83d, ""));
+    fs::create_dir(&folder)?;
+    fs::write(folder.join(name(0xdc00, ".txt")), b"content")?;
+    let reference = reference(&folder)?;
+    f.enqueue(&[Entry {
+        key: format!("F:{reference}"),
+        reference: Some(reference),
+        kind: MOVED_FOLDER,
+        relative: None,
+        ..f.entry("", 1, 100)
+    }])?;
+    let root = native::open(&source, GENERIC_READ, FILE_FLAG_BACKUP_SEMANTICS)?;
+    let mut workers = Workers::start(
+        f.config.clone(),
+        f.store.clone(),
+        f.log.clone(),
+        vec![CopyVolume {
+            volume: f.volume.volume.clone(),
+            root: Some(Arc::new(root)),
+        }],
+        Arc::new(AtomicBool::new(false)),
+    )?;
+    let done = drain(&mut workers, &f.store, id);
+    workers.shutdown()?;
+    done?;
+    let copy = f.root.join("destination/name \u{fffd}/name \u{fffd}.txt");
+    ensure!(
+        fs::read(copy).is_ok_and(|text| text == b"content"),
+        "A file with a broken name is not in the backup"
+    );
+    Ok(())
+}
 fn paths() -> Result<()> {
     let f = Fixture::new("paths", |_| {})?;
     let names = [
         "CrossDevice/ignored",
+        "$Extend/$Deleted/0001",
         "AppData/NearDisk/NearDiskCache/index.db",
         "AppData/NearDisk/neardiskcache/files/1",
         "AppData/NearDisk/config.toml",
-        "unicodÃ©-æ–‡æ›¸.txt",
+        "unicod\u{e9}-\u{6587}\u{66f8}.txt",
         "long/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb/cccccccccccccccccccccccccccccccccccccccccccccccccc/dddddddddddddddddddddddddddddddddddddddddddddddddd/payload",
     ];
     for name in names {
@@ -800,7 +949,11 @@ fn paths() -> Result<()> {
             .exists(),
         "NearDisk's cache copied"
     );
-    for name in &names[3..] {
+    ensure!(
+        !f.root.join("destination/$Extend").exists(),
+        "Windows' own data copied"
+    );
+    for name in &names[4..] {
         ensure!(
             fs::read(f.root.join("destination").join(name))? == b"source",
             "Unicode or long path failed"
@@ -1478,6 +1631,14 @@ mod tests {
     #[test]
     fn file_failures() {
         failures().unwrap()
+    }
+    #[test]
+    fn refused_files() {
+        refused().unwrap()
+    }
+    #[test]
+    fn names_that_are_not_unicode() {
+        broken_names().unwrap()
     }
     #[test]
     fn unicode_and_exclusions() {

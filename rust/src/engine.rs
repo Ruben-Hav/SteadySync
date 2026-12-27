@@ -284,6 +284,9 @@ fn configured(store: &SharedStore, config: &Config) -> Result<Vec<Status>> {
     });
     Ok(statuses)
 }
+/// How often to look for failed files, and how long ago they must have failed to be tried again.
+const FAILED_CHECK: Duration = Duration::from_secs(3600);
+const FAILED_SECONDS: i64 = 86400;
 pub fn run(
     config: Arc<Config>,
     store: SharedStore,
@@ -412,6 +415,7 @@ pub fn run(
     )?;
     let mut status_at = Instant::now();
     let mut summary_at = Instant::now();
+    let mut failed_at = Instant::now() + FAILED_CHECK;
     let result = (|| -> Result<()> {
         while !cancel.load(Ordering::Relaxed) {
             for volume in &mut volumes {
@@ -419,6 +423,10 @@ pub fn run(
             }
             store.lock().unwrap().flush(false)?;
             workers.schedule()?;
+            if Instant::now() >= failed_at {
+                store.lock().unwrap().retry_failed(FAILED_SECONDS)?;
+                failed_at = Instant::now() + FAILED_CHECK;
+            }
             if Instant::now() >= status_at {
                 let statuses = configured(&store, &config)?;
                 if Instant::now() >= summary_at {

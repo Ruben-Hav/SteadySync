@@ -34,6 +34,9 @@ pub type Cancellation = Arc<AtomicBool>;
 pub const BUFFER_SIZE: usize = 512 * 1024;
 /// What is in a moved folder goes after new changes (100) and before the full scan (10).
 /// Files go before folders, so that the queue doesn't have to hold a whole tree at once.
+/// How often a refused file is tried again within a few minutes. After that it counts as failed,
+/// and is only tried once a day and at every start.
+const REFUSALS: u32 = 5;
 const MOVED_FILE_PRIORITY: i64 = 50;
 const MOVED_FOLDER_PRIORITY: i64 = 49;
 
@@ -272,10 +275,10 @@ impl Copier {
                 // Skipping a folder would skip everything in it, so that is tried again.
                 if matches!(code, Some(32 | 33)) && job.kind != MOVED_FOLDER {
                     store.complete(job, 0, false, true)?
-                } else if code == Some(5) {
-                    store.fail(job, &message)?
                 } else if disappeared {
                     store.complete(job, 0, false, false)?
+                } else if code == Some(5) && job.attempts >= REFUSALS {
+                    store.fail(job, &message)?
                 } else {
                     store.retry(job.id, &message, (5i64 << job.attempts.min(8)).min(3600))?;
                     store.error(job.volume, &message)?;

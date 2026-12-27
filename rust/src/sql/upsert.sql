@@ -22,6 +22,7 @@ ON CONFLICT(volume_id, source_key, operation) DO UPDATE SET
     expected_modified_ticks=CASE WHEN jobs.state='in_progress' THEN jobs.expected_modified_ticks WHEN excluded.source_usn > jobs.source_usn THEN NULL ELSE jobs.expected_modified_ticks END,
     partial_bytes=CASE WHEN jobs.state='in_progress' THEN jobs.partial_bytes WHEN excluded.source_usn > jobs.source_usn THEN 0 ELSE jobs.partial_bytes END,
     temporary_name=jobs.temporary_name,
+    attempts=CASE WHEN jobs.state='failed' AND excluded.source_usn > jobs.source_usn THEN 0 ELSE jobs.attempts END,
     next_attempt_utc=CASE WHEN jobs.state='in_progress' OR excluded.source_usn=jobs.source_usn THEN jobs.next_attempt_utc
         WHEN $quiet=0 THEN jobs.change_not_before_utc ELSE MAX(COALESCE(jobs.change_not_before_utc,''),MIN($until,
             strftime('%Y-%m-%dT%H:%M:%f',COALESCE(jobs.debounce_started_utc,$now),

@@ -436,6 +436,15 @@ impl Store {
         self.resolved.remove(&job.id);
         Ok(())
     }
+    /// Tries files again that failed longer ago than this. Most of them are gone by then.
+    pub fn retry_failed(&mut self, seconds: i64) -> Result<usize> {
+        self.transaction(|s| {
+            Ok(s.conn.execute(
+                "UPDATE jobs SET state='pending',next_attempt_utc=NULL WHERE state='failed' AND updated_utc<=?1",
+                [timestamp_after(-seconds)],
+            )?)
+        })
+    }
     pub fn changed(&mut self, id: i64, usn: i64, error: &str) -> Result<()> {
         let failures =
             self.conn

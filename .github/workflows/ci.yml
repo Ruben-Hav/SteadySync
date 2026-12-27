@@ -71,6 +71,7 @@ jobs:
     runs-on: windows-latest
     timeout-minutes: 10
     permissions:
+      actions: read # to get the installer while the repository is private
       contents: write
     steps:
       - name: Publish the installer

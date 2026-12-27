@@ -1,3 +1,5 @@
+<img src="assets/steadysync.png" width="80" align="right" alt="">
+
 # SteadySync
 
 Quiet, continuous backup of whole Windows drives to a NAS or network folder.
@@ -9,56 +11,14 @@ SteadySync copies a drive once, then follows what Windows records about changed 
 
 ## Install
 
-You need 64-bit Windows 10 or 11, an administrator account, and a network folder you can write to. The drives you back up must be NTFS, which is normal for Windows.
+You need 64-bit Windows 10 (1809) or 11, an administrator account, and a network folder you can write to. The drives you back up must be NTFS, which is normal for Windows.
 
-There is no download yet, so you build the program first.
+1. Run `SteadySync-Setup.exe` from [Releases](https://github.com/Ruben-Hav/SteadySync/releases) and click **Install**. If Windows says it doesn't know the program, click **More info > Run anyway**.
+2. In the settings that open, click **Add**, choose a drive and a network folder, such as `C:\` and `\\nas\Backups\MyPC\C`, and click **Save**.
 
-1. Install [Rust](https://rustup.rs) and the Visual Studio C++ build tools (a few GB):
+The backup starts right away, and from then on every time you sign in. If your NAS asks for a password, open the network folder in Explorer once and let Windows remember it.
 
-   ```powershell
-   winget install Rustlang.Rustup
-   winget install Microsoft.VisualStudio.2022.BuildTools --override "--passive --wait --add Microsoft.VisualStudio.Workload.VCTools --includeRecommended"
-   ```
-
-2. Download this repository with **Code > Download ZIP** and extract it. Open PowerShell **as administrator** in that folder and build it:
-
-   ```powershell
-   powershell -ExecutionPolicy Bypass -File rust\build.ps1
-   ```
-
-3. In the same window, install it and have it start when you sign in:
-
-   ```powershell
-   $folder = "$env:ProgramFiles\SteadySync"
-   Stop-ScheduledTask SteadySync -ErrorAction SilentlyContinue
-   Wait-Process SteadySync -Timeout 60 -ErrorAction SilentlyContinue
-   New-Item $folder -ItemType Directory -Force | Out-Null
-   Copy-Item artifacts\releases\2.5.0-rust\SteadySync.exe $folder
-   $task = @{
-       TaskName = 'SteadySync'
-       Action   = New-ScheduledTaskAction -Execute "$folder\SteadySync.exe"
-       Trigger  = New-ScheduledTaskTrigger -AtLogOn -User "$env:USERDOMAIN\$env:USERNAME"
-       Settings = New-ScheduledTaskSettingsSet -ExecutionTimeLimit 0 -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries
-       RunLevel = 'Highest'
-   }
-   Register-ScheduledTask @task -Force | Out-Null
-   Start-ScheduledTask SteadySync
-   ```
-
-4. The settings open. Click **Add**, choose a drive and a network folder, such as `C:\` and `\\nas\Backups\MyPC\C`, and click **Save**.
-
-If your NAS asks for a password, open the network folder in Explorer once and let Windows remember it.
-
-**Update:** download the new version and repeat steps 2 and 3. Your settings and progress are kept.
-
-**Uninstall:** run this in PowerShell as administrator. Your backup and settings stay.
-
-```powershell
-Stop-ScheduledTask SteadySync
-Wait-Process SteadySync -Timeout 60 -ErrorAction SilentlyContinue
-Unregister-ScheduledTask SteadySync -Confirm:$false
-Remove-Item "$env:ProgramFiles\SteadySync" -Recurse
-```
+To update, run the new setup file. To uninstall, use **Settings > Apps** in Windows. Your settings and backup stay in both cases.
 
 ## Good to know
 
@@ -79,5 +39,12 @@ Remove-Item "$env:ProgramFiles\SteadySync" -Recurse
 
 - [`rust/`](rust/README.md): the program, how it works, and all settings and commands.
 - [`rust/VALIDATION.md`](rust/VALIDATION.md): what was tested and measured.
+- `installer/build.ps1` makes the setup file. It needs Rust, the Visual Studio C++ build tools, Python and [Inno Setup 6](https://jrsoftware.org/isinfo.php).
 - [`src/SteadySync/`](src/SteadySync/README.md): the original C# version, kept as a reference.
 - [`benchmarks/`](benchmarks/README.md): benchmarks of the C# version.
+
+To release, update the version in `rust/Cargo.toml` and push a `v*` tag. GitHub then makes a draft release.
+
+## License
+
+[GPL-3.0](LICENSE)

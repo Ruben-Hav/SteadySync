@@ -10,8 +10,8 @@ Requires Windows x64, Rust 1.85 or later with the MSVC toolchain, and Visual
 Studio's Desktop development with C++ tools / Windows SDK. SQLite is compiled
 into the executable; no .NET installation or separate SQLite DLL is needed.
 Dependency versions are recorded in `Cargo.lock`.
-The current MSVC build also imports `VCRUNTIME140.dll`; a target PC needs the
-[Microsoft Visual C++ x64 runtime](https://aka.ms/vs/17/release/vc_redist.x64.exe). The build tools include it.
+The Microsoft C runtime is built in too (`.cargo/config.toml`), so the program needs
+no other files.
 
 From the repository root:
 
@@ -19,7 +19,7 @@ From the repository root:
 .\rust\build.ps1 -Test -InteractiveTests
 ```
 
-The current package is staged in `artifacts/releases/2.5.0-rust/`. Unit tests can run
+The current package is staged in `artifacts/releases/<version>-rust/`. Unit tests can run
 without administrator rights. The interactive tests briefly create a native
 tray icon and require Explorer in the current desktop session.
 
@@ -78,8 +78,8 @@ so a window can flash. Foreground Ctrl+C requests a durable shutdown.
 `--once` performs one discovery cycle and at most one copy per configured volume.
 `--status` and `--find-job <pattern>` return read-only JSON diagnostics.
 `--open-id-probe <local-file>` checks Windows file-ID resolution without scanning
-a volume. Building does not install or update anything; the
-[main README](../README.md#install) has the steps for that.
+a volume. Building does not install or update anything. `installer/build.ps1` makes a
+setup program that does.
 
 ## Settings
 

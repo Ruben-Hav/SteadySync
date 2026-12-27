@@ -24,6 +24,7 @@ use std::{
         Arc, Mutex,
         atomic::{AtomicBool, Ordering},
     },
+    time::{Duration, Instant},
 };
 
 /// `windowless` is the program that starts at sign-in: it has no console to report to.
@@ -40,6 +41,15 @@ pub fn start(windowless: bool) {
 fn warn(text: &str) {
     use windows_sys::Win32::UI::WindowsAndMessaging::MB_ICONWARNING;
     settings::message(std::ptr::null_mut(), text, MB_ICONWARNING);
+}
+/// Runs the sign-in task that the installer made. Without one there is nothing to start.
+fn start_installed() {
+    use std::os::windows::process::CommandExt;
+    use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
+    let _ = std::process::Command::new("schtasks.exe")
+        .args(["/run", "/tn", "SteadySync"])
+        .creation_flags(CREATE_NO_WINDOW)
+        .status();
 }
 fn flag(args: &[String], name: &str) -> bool {
     args.iter().any(|a| a.eq_ignore_ascii_case(name))
@@ -143,12 +153,16 @@ fn run(windowless: bool) -> Result<()> {
     // Without a console there is nobody to ask for a config file, so start with the settings.
     if only_settings || (windowless && !config_path.exists()) {
         let saved = settings::run(&config_path)?;
-        if only_settings && saved && native::other_engine_running()? {
-            settings::message(
-                std::ptr::null_mut(),
-                "Saved. The running SteadySync uses these settings after it is restarted.",
-                windows_sys::Win32::UI::WindowsAndMessaging::MB_ICONINFORMATION,
-            );
+        if only_settings && saved {
+            if native::other_engine_running()? {
+                settings::message(
+                    std::ptr::null_mut(),
+                    "Saved. The running SteadySync uses these settings after it is restarted.",
+                    windows_sys::Win32::UI::WindowsAndMessaging::MB_ICONINFORMATION,
+                );
+            } else if windowless && value(&args, "--config")?.is_none() {
+                start_installed();
+            }
         }
         if only_settings || !saved {
             return Ok(());
@@ -171,10 +185,15 @@ fn run(windowless: bool) -> Result<()> {
         }
         return Ok(());
     }
-    ensure!(
-        !native::other_engine_running()?,
-        "A SteadySync.exe process is running. Stop the installed engine before starting the Rust engine"
-    );
+    // The settings window from the Start menu is the same program, and may still be closing.
+    let patience = Instant::now() + Duration::from_secs(5);
+    while native::other_engine_running()? {
+        ensure!(
+            Instant::now() < patience,
+            "A SteadySync.exe process is running. Stop the installed engine before starting the Rust engine"
+        );
+        std::thread::sleep(Duration::from_millis(100));
+    }
     let _engine = native::named_mutex("Local\\SteadySync.NativeEngine")?;
     let hash = Sha256::digest(config_path.to_string_lossy().as_bytes())
         .iter()
@@ -388,7 +407,7 @@ fn validate_args(args: &[String]) -> Result<()> {
 }
 fn help() {
     println!(
-        r#"SteadySync Rust 2.5.0 - bounded-memory, eventually consistent NTFS-to-NAS backup
+        r#"SteadySync Rust {} - bounded-memory, eventually consistent NTFS-to-NAS backup
 
   steadysync-rust.exe [--config <path>] [--once | --background | --minimized]
   steadysync-rust.exe [--config <path>] --settings
@@ -407,6 +426,7 @@ fn help() {
 Live volume access requires administrator rights. Stop the installed engine
 before a write run. Diagnostic status/config commands are read-only. Self-tests
 and benchmarks use only unique local data under artifacts\CrossDevice.
-"#
+"#,
+        env!("CARGO_PKG_VERSION")
     )
 }

@@ -48,6 +48,7 @@ __pycache__/
 
 # Published packages, rollback copies and archived local state
 /artifacts/
+/dist/
 /release/
 /release-*/
 /publish/

@@ -22,7 +22,8 @@ if ($InteractiveTests) {
     & $binary --self-test
     if ($LASTEXITCODE -ne 0) { throw 'Interactive Rust self-tests failed.' }
 }
-$package = Join-Path $projectRoot 'artifacts\releases\2.5.0-rust'
+$version = (Get-Item -LiteralPath $binary).VersionInfo.ProductVersion
+$package = Join-Path $projectRoot "artifacts\releases\$version-rust"
 New-Item -ItemType Directory -Path $package -Force | Out-Null
 Copy-Item -LiteralPath $binary -Destination (Join-Path $package 'steadysync-rust.exe')
 # The same engine without a console window: the one to start at sign-in.

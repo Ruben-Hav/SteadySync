@@ -23,6 +23,8 @@ const PATIENCE_MILLISECONDS: u32 = 500;
 pub struct Card {
     pub title: String,
     pub state: String,
+    /// There is nothing left to do. NearDisk gives the state another color then.
+    pub done: bool,
     pub tip: String,
     pub rows: Vec<Row>,
 }

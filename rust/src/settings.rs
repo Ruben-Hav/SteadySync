@@ -2,7 +2,7 @@
 use crate::{
     form::{Drive, Form},
     native::wide,
-    tray::{create_font, fill, make_icon, round_fill, text_aligned},
+    tray::{ACCENT, create_font, fill, make_icon, round_fill, text_aligned},
 };
 use anyhow::{Result, ensure};
 use std::{
@@ -55,7 +55,6 @@ const HEIGHT: i32 = 652;
 const BACKGROUND: u32 = 0x00202020;
 const FIELD: u32 = 0x002b2b2b;
 const BORDER: u32 = 0x00484848;
-const ACCENT: u32 = 0x00df9b50;
 const BRIGHT: u32 = 0x00f3f3f3;
 const NORMAL: u32 = 0x00cecece;
 const MUTED: u32 = 0x009c9c9c;
@@ -729,7 +728,7 @@ unsafe fn draw_item(state: &State, item: &DRAWITEMSTRUCT) {
     let id = item.CtlID as u16;
     if id == DRIVES {
         let chosen = on(ODS_SELECTED);
-        unsafe { fill(dc, &area, if chosen { 0x00584430 } else { FIELD }) };
+        unsafe { fill(dc, &area, if chosen { 0x006b4214 } else { FIELD }) };
         if let Some(drive) = state.drives.borrow().get(item.itemID as usize) {
             let middle = area.left + scale(120);
             let shown = |value: &str, left: i32, right: i32, color: u32| unsafe {
@@ -805,7 +804,7 @@ unsafe fn draw_item(state: &State, item: &DRAWITEMSTRUCT) {
     let primary = id == SAVE;
     let face = match (primary, on(ODS_SELECTED)) {
         (true, false) => ACCENT,
-        (true, true) => 0x00c08040,
+        (true, true) => 0x00d17a1f,
         (false, false) => 0x00383838,
         (false, true) => 0x002e2e2e,
     };

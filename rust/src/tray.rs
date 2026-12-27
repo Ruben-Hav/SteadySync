@@ -30,6 +30,13 @@ use windows_sys::Win32::{
 };
 const CALLBACK: u32 = WM_APP + 1;
 const STOP: u32 = WM_APP + 2;
+/// Colors as Windows wants them: blue, green, red. NearDisk's panel has the same ones.
+pub const ACCENT: u32 = 0x00ff9b2e;
+/// Behind the white text of a state: everything is fine, or it is busy.
+const DONE: u32 = 0x00457f1b;
+const BUSY: u32 = 0x00db6a1a;
+const LIVELY: u32 = 0x00ffbb5c;
+const WARNING: u32 = 0x004ab9ff;
 
 pub struct Tray {
     window: usize,
@@ -370,7 +377,7 @@ fn card(statuses: &[Status], bytes_per_second: f64) -> Card {
         "Repair pending",
         "Syncing",
         "Waiting",
-        "Up to date",
+        UP_TO_DATE,
     ]
     .into_iter()
     .find(|state| statuses.iter().any(|s| mapping_state(s).starts_with(state)))
@@ -404,6 +411,7 @@ fn card(statuses: &[Status], bytes_per_second: f64) -> Card {
     Card {
         title: "SteadySync".into(),
         state: state.into(),
+        done: state == UP_TO_DATE,
         tip: format!("SteadySync · {} queued", count_text(total)),
         rows,
     }
@@ -571,13 +579,14 @@ fn count_text(value: i64) -> String {
     }
     text
 }
+const UP_TO_DATE: &str = "Up to date";
 fn mapping_state(status: &Status) -> String {
     let state = match status.baseline_state.as_str() {
         "running" => "Initial scan",
         "repair" => "Repair scan",
         "complete" if status.journal_gap => "Repair pending",
         "complete" if status.pending + status.retrying > 0 => "Syncing",
-        "complete" => "Up to date",
+        "complete" => UP_TO_DATE,
         _ => "Waiting",
     };
     if status.journal_gap && status.baseline_state != "repair" && state != "Repair pending" {
@@ -644,7 +653,12 @@ unsafe fn mapping_card(context: &Context, dc: HDC, s: &Status, rect: RECT, top: 
         bottom: card.top + scale(31),
     };
     unsafe {
-        round_fill(dc, pill, scale(10), 0x0046382a);
+        round_fill(
+            dc,
+            pill,
+            scale(10),
+            if state == UP_TO_DATE { DONE } else { BUSY },
+        );
         text(
             dc,
             &state,
@@ -654,7 +668,7 @@ unsafe fn mapping_card(context: &Context, dc: HDC, s: &Status, rect: RECT, top: 
                 ..pill
             },
             context.header.get(),
-            0x00dfb477,
+            0x00ffffff,
         );
         text(
             dc,
@@ -743,7 +757,7 @@ unsafe fn mapping_card(context: &Context, dc: HDC, s: &Status, rect: RECT, top: 
                 bottom: card.top + scale(102),
             },
             context.body.get(),
-            if s.failed > 0 { 0x0082b5e3 } else { 0x00adadad },
+            if s.failed > 0 { WARNING } else { 0x00adadad },
             DT_RIGHT | DT_END_ELLIPSIS,
         );
     }
@@ -782,7 +796,7 @@ unsafe fn draw_panel(context: &Context, dc: HDC, rect: RECT, dpi: u32) {
                 bottom: scale(44),
                 ..rect
             },
-            0x00df9b50,
+            ACCENT,
         )
     };
     unsafe {
@@ -924,7 +938,7 @@ unsafe fn draw_panel(context: &Context, dc: HDC, rect: RECT, dpi: u32) {
                 bottom: scale(220),
             },
             context.body.get(),
-            0x00dfb477,
+            LIVELY,
         );
     }
     for (i, s) in statuses.iter().take(12).enumerate() {
@@ -1157,7 +1171,7 @@ mod tests {
             drive("D:\\", "complete", 0, 0),
         ];
         let shown = card(&both, 2.5 * MIB);
-        assert_eq!(shown.state, "Repair scan");
+        assert_eq!((&*shown.state, shown.done), ("Repair scan", false));
         assert_eq!(shown.tip, "SteadySync · 12,345 queued");
         let rows = shown
             .rows
@@ -1172,7 +1186,8 @@ mod tests {
                 ("2.50 MiB/s", "", false),
             ]
         );
-        assert_eq!(card(&both[1..], 0.0).state, "Up to date");
+        let fine = card(&both[1..], 0.0);
+        assert_eq!((&*fine.state, fine.done), ("Up to date", true));
         assert_eq!(card(&[], 0.0).state, "Starting");
         let many = vec![both[1].clone(); 7];
         assert_eq!(card(&many, 0.0).rows.last().unwrap().right, "and 2 more");

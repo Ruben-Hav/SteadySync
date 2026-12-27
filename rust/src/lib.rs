@@ -1,5 +1,4 @@
 mod bandwidth;
-mod benchmark;
 mod config;
 mod copy;
 mod engine;
@@ -12,7 +11,6 @@ mod network;
 mod rate;
 mod selftest;
 mod settings;
-mod speed_benchmark;
 mod store;
 mod tray;
 
@@ -33,7 +31,7 @@ pub fn start(windowless: bool) {
         if windowless {
             warn(&format!("SteadySync stopped.\n\n{e:#}"));
         } else {
-            eprintln!("SteadySync Rust failed: {e:#}");
+            eprintln!("SteadySync failed: {e:#}");
         }
         std::process::exit(1)
     }
@@ -65,14 +63,6 @@ fn value<'a>(args: &'a [String], name: &str) -> Result<Option<&'a str>> {
         Ok(None)
     }
 }
-fn number<T: std::str::FromStr>(args: &[String], name: &str, default: T) -> Result<T>
-where
-    T::Err: std::error::Error + Send + Sync + 'static,
-{
-    value(args, name)?
-        .map(|s| s.parse().with_context(|| format!("Invalid {name}")))
-        .unwrap_or(Ok(default))
-}
 fn run(windowless: bool) -> Result<()> {
     let args = std::env::args().skip(1).collect::<Vec<_>>();
     validate_args(&args)?;
@@ -82,31 +72,6 @@ fn run(windowless: bool) -> Result<()> {
     }
     if flag(&args, "--self-test") {
         return selftest::run();
-    }
-    if flag(&args, "--benchmark") {
-        return benchmark::run(
-            number(&args, "--files", 8192)?,
-            number(&args, "--size", 16384)?,
-            number(&args, "--rate", 10.0)?,
-            number(&args, "--file-limit", 250)?,
-            flag(&args, "--tray"),
-        );
-    }
-    if flag(&args, "--speed-benchmark") {
-        return speed_benchmark::run(speed_benchmark::Options {
-            files: number(&args, "--files", 1024)?,
-            size: number(&args, "--size", 4096)?,
-            workers: number(&args, "--workers", 2)?,
-            rate: number(&args, "--rate", 10.0)?,
-            file_limit: number(&args, "--file-limit", 250)?,
-            mixed: flag(&args, "--mixed"),
-            legacy: flag(&args, "--legacy"),
-            legacy_metadata: flag(&args, "--legacy-metadata"),
-            relaxed: flag(&args, "--relaxed-small-files"),
-            turn_mib: number(&args, "--turn-mib", 32)?,
-            large_workers: number(&args, "--large-workers", 2)?,
-            destination: value(&args, "--benchmark-destination")?.map(PathBuf::from),
-        });
     }
     if let Some(index) = args.iter().position(|s| s.eq_ignore_ascii_case("--probe")) {
         let root = args
@@ -190,7 +155,7 @@ fn run(windowless: bool) -> Result<()> {
     while native::other_engine_running()? {
         ensure!(
             Instant::now() < patience,
-            "A SteadySync.exe process is running. Stop the installed engine before starting the Rust engine"
+            "SteadySync is already running. Stop it first"
         );
         std::thread::sleep(Duration::from_millis(100));
     }
@@ -211,7 +176,7 @@ fn run(windowless: bool) -> Result<()> {
     }
     let once = flag(&args, "--once");
     if !background {
-        println!("SteadySync Rust running. Ctrl+C requests a durable shutdown.");
+        println!("SteadySync is running. Ctrl+C requests a durable shutdown.");
     }
     let saved = Arc::new(AtomicBool::new(false));
     let link = settings::Link {
@@ -282,7 +247,7 @@ fn serve(
     };
     log.write(
         "INFO",
-        concat!("SteadySync Rust ", env!("CARGO_PKG_VERSION"), " starting"),
+        concat!("SteadySync ", env!("CARGO_PKG_VERSION"), " starting"),
     );
     let _monitor = if adaptive {
         Some(bandwidth::Monitor::start(
@@ -337,41 +302,14 @@ fn validate_args(args: &[String]) -> Result<()> {
     while index < args.len() {
         let arg = args[index].to_ascii_lowercase();
         match arg.as_str() {
-            "--config"
-            | "--find-job"
-            | "--open-id-probe"
-            | "--files"
-            | "--size"
-            | "--rate"
-            | "--file-limit"
-            | "--workers"
-            | "--turn-mib"
-            | "--large-workers"
-            | "--benchmark-destination" => {
+            "--config" | "--find-job" | "--open-id-probe" => {
                 ensure!(
                     args.get(index + 1).is_some_and(|v| !v.starts_with("--")),
                     "{} requires a value",
                     args[index]
                 );
-                if matches!(arg.as_str(), "--find-job" | "--open-id-probe") {
+                if arg != "--config" {
                     modes += 1;
-                }
-                if matches!(
-                    arg.as_str(),
-                    "--files"
-                        | "--size"
-                        | "--rate"
-                        | "--file-limit"
-                        | "--workers"
-                        | "--turn-mib"
-                        | "--large-workers"
-                        | "--benchmark-destination"
-                ) {
-                    ensure!(
-                        flag(args, "--benchmark") || flag(args, "--speed-benchmark"),
-                        "{} is only valid in benchmark mode",
-                        args[index]
-                    );
                 }
                 index += 1;
             }
@@ -381,51 +319,37 @@ fn validate_args(args: &[String]) -> Result<()> {
                     index += 1;
                 }
             }
-            "--help" | "-h" | "/?" | "--self-test" | "--benchmark" | "--speed-benchmark"
-            | "--status" | "--check-config" | "--network-probe" | "--once" | "--settings" => {
+            "--help" | "-h" | "/?" | "--self-test" | "--status" | "--check-config"
+            | "--network-probe" | "--once" | "--settings" => {
                 modes += 1;
             }
             "--background" | "--minimized" => {}
-            "--mixed" | "--legacy" | "--legacy-metadata" | "--relaxed-small-files" => ensure!(
-                flag(args, "--speed-benchmark"),
-                "{} is only valid with --speed-benchmark",
-                args[index]
-            ),
-            "--tray" => ensure!(
-                flag(args, "--benchmark"),
-                "--tray is only valid with --benchmark"
-            ),
             _ => bail!("Unknown argument: {}", args[index]),
         }
         index += 1;
     }
     ensure!(
         modes <= 1,
-        "Choose only one diagnostic, test, benchmark or --once mode"
+        "Choose only one diagnostic, test or --once mode"
     );
     Ok(())
 }
 fn help() {
     println!(
-        r#"SteadySync Rust {} - bounded-memory, eventually consistent NTFS-to-NAS backup
+        r#"SteadySync {} - quiet, continuous backup of Windows drives to a NAS
 
-  steadysync-rust.exe [--config <path>] [--once | --background | --minimized]
-  steadysync-rust.exe [--config <path>] --settings
-  steadysync-rust.exe [--config <path>] --check-config
-  steadysync-rust.exe [--config <path>] --status
-  steadysync-rust.exe [--config <path>] --network-probe
-  steadysync-rust.exe [--config <path>] --find-job <source-key-pattern>
-  steadysync-rust.exe --probe [C:\]
-  steadysync-rust.exe --open-id-probe <local-file>
-  steadysync-rust.exe --self-test
-  steadysync-rust.exe --benchmark [--files 8192] [--size 16384] [--rate 10]
-                       [--file-limit 250] [--tray]
-  steadysync-rust.exe --speed-benchmark [--files 1024] [--size 4096]
-                       [--workers 2] [--mixed] [--benchmark-destination <UNC folder>]
+  steadysync-cli.exe [--config <path>] [--once | --background | --minimized]
+  steadysync-cli.exe [--config <path>] --settings
+  steadysync-cli.exe [--config <path>] --check-config
+  steadysync-cli.exe [--config <path>] --status
+  steadysync-cli.exe [--config <path>] --network-probe
+  steadysync-cli.exe [--config <path>] --find-job <source-key-pattern>
+  steadysync-cli.exe --probe [C:\]
+  steadysync-cli.exe --open-id-probe <local-file>
+  steadysync-cli.exe --self-test
 
-Live volume access requires administrator rights. Stop the installed engine
-before a write run. Diagnostic status/config commands are read-only. Self-tests
-and benchmarks use only unique local data under artifacts\CrossDevice.
+Reading a drive requires administrator rights. Stop the installed SteadySync before
+starting a backup here. The self-test uses only its own local files.
 "#,
         env!("CARGO_PKG_VERSION")
     )

@@ -37,10 +37,8 @@ To update, run the new setup file. To uninstall, use **Settings > Apps** in Wind
 
 ## Development
 
-- [`rust/`](rust/README.md): the program, how it works, what is tested, and all settings and commands.
+- [`rust/`](rust/README.md): the program, how it works, what is tested, and all settings.
 - `installer/build.ps1` makes the setup file. It needs Rust, the Visual Studio C++ build tools, Python and [Inno Setup 6](https://jrsoftware.org/isinfo.php).
-- [`src/SteadySync/`](src/SteadySync/README.md): the original C# version, kept as a reference.
-- [`benchmarks/`](benchmarks/README.md): benchmarks of the C# version.
 
 To release, update the version in `rust/Cargo.toml` and push a `v*` tag. GitHub then makes a draft release.
 

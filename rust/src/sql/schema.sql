@@ -1,4 +1,3 @@
--- Compatible with src/SteadySync SQLite state and recovery semantics.
 CREATE TABLE IF NOT EXISTS volumes (
     id INTEGER PRIMARY KEY,
     local_root TEXT NOT NULL UNIQUE,

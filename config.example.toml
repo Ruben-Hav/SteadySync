@@ -5,7 +5,7 @@ copy_workers = 8
 # Used only in fixed mode (adaptive_bandwidth = false):
 # max_megabytes_per_second = 10.0
 max_files_per_second = 250
-# Rust background SMB runs adapt without a fixed bandwidth ceiling.
+# Adapts the speed to how busy the network is, without a fixed limit.
 adaptive_bandwidth = true
 adaptive_start_megabytes_per_second = 0.5
 adaptive_min_megabytes_per_second = 0.125

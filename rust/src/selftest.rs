@@ -189,7 +189,7 @@ pub fn run() -> Result<()> {
         println!("PASS {name}");
     }
     println!(
-        "SteadySync Rust self-test passed ({} scenarios, {:.2}s).",
+        "SteadySync self-test passed ({} scenarios, {:.2}s).",
         scenarios.len(),
         started.elapsed().as_secs_f64()
     );
@@ -887,7 +887,10 @@ fn moved_folder() -> Result<()> {
     f.file("$RECYCLE.BIN/S-1/desktop.ini", b"")?;
     // The backup from before the move.
     fs::create_dir_all(backup.join("old/project"))?;
-    fs::write(backup.join("old/project/a.txt"), b"a")?;
+    fs::copy(
+        source.join("old/project/a.txt"),
+        backup.join("old/project/a.txt"),
+    )?;
 
     fs::create_dir(source.join("new"))?;
     fs::rename(source.join("old/project"), source.join("new/renamed"))?;

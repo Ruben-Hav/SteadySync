@@ -1,4 +1,3 @@
--- Compatible with src/SteadySync SQLite state and recovery semantics.
 INSERT INTO jobs (
     volume_id, source_key, file_reference, source_usn, operation, kind,
     relative_path, state, priority, created_utc, updated_utc)

@@ -1,4 +1,3 @@
--- Compatible with src/SteadySync SQLite state and recovery semantics.
 CREATE TABLE IF NOT EXISTS queue_counts (
     volume_id INTEGER PRIMARY KEY REFERENCES volumes(id) ON DELETE CASCADE,
     pending INTEGER NOT NULL DEFAULT 0,retrying INTEGER NOT NULL DEFAULT 0,

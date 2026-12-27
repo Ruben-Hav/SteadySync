@@ -1,4 +1,3 @@
--- Compatible with src/SteadySync SQLite state and recovery semantics.
 UPDATE jobs SET state='pending',
     copy_lane=CASE WHEN next_source_usn > source_usn THEN 0 ELSE copy_lane END,
     expected_size=CASE WHEN next_source_usn > source_usn THEN NULL ELSE expected_size END,

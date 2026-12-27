@@ -133,7 +133,7 @@ unsafe fn create(
     // DPI state and window classes are process-local; existing manifest settings take precedence.
     unsafe { SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
     let instance = unsafe { GetModuleHandleW(null()) };
-    let class = wide("SteadySyncRustStatus");
+    let class = wide("SteadySyncStatus");
     let wc = WNDCLASSW {
         lpfnWndProc: Some(procedure),
         hInstance: instance,
@@ -802,7 +802,7 @@ unsafe fn draw_panel(context: &Context, dc: HDC, rect: RECT, dpi: u32) {
     unsafe {
         text(
             dc,
-            "SteadySync · Rust",
+            "SteadySync",
             RECT {
                 left: scale(18),
                 top: 0,
@@ -1084,7 +1084,7 @@ pub unsafe fn make_icon() -> Result<HICON> {
         "Unable to allocate tray glyph"
     );
     let pixels = unsafe { std::slice::from_raw_parts_mut(pointer as *mut u32, 32 * 32) };
-    // Match the original C# glyph, including 4x4 coverage and premultiplied white
+    // A glyph with 4x4 coverage and premultiplied white
     // edges. Rasterize once into the existing bitmap; no render loop or cache.
     const SAMPLES: usize = 4;
     for pixel_y in 0..32 {

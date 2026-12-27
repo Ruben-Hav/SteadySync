@@ -1,77 +1,11 @@
-# .NET build output and local IDE state
-**/bin/
-**/obj/
-.vs/
-.idea/
-*.user
-*.suo
-*.rsuser
-*.userosscache
-*.sln.docstates
-TestResults/
-*.coverage
-*.coveragexml
-
-# Python helpers
-__pycache__/
-*.py[cod]
-.venv/
-
-# Rust build output; Cargo.lock remains trackable for reproducible app builds
-**/target/
-
-# Machine-specific configuration and secrets; keep examples trackable
-/config.toml
-/config.local.toml
-.env
-.env.*
-!.env.example
-!.env.*.example
-
-# Local runtime state, journals and logs
-*.db
-*.db-wal
-*.db-shm
-*.db-journal
-*.sqlite
-*.sqlite-wal
-*.sqlite-shm
-*.sqlite-journal
-*.sqlite3
-*.sqlite3-wal
-*.sqlite3-shm
-*.sqlite3-journal
-*.log
-*.log.*
-/checkpoint.txt
-/state.json
-
-# Published packages, rollback copies and archived local state
+# Built files
 /artifacts/
 /dist/
-/release/
-/release-*/
-/publish/
-/publish-*/
-/SteadySyncRelease/
-/SteadySync/
-/deployment-backups/
-/SteadySync-*.zip
+target/
+__pycache__/
 
-# Generated benchmark data and binaries. Keep tooling, baseline source and REPORT.md.
-/benchmarks/results/
-/benchmarks/results-*/
-/benchmarks/CrossDevice/
-/benchmarks/out-*/
-/benchmarks/original-build/
-/benchmarks/candidate-build/
-/benchmarks/aot-original/
-/benchmarks/summary.json
-/benchmarks/summary.csv
-/benchmarks/validation.json
-/benchmarks/installation-status.json
-
-# OS files
-Thumbs.db
-Desktop.ini
-.DS_Store
+# Your own settings, state and log
+/config.toml
+*.db
+*.db-*
+*.log

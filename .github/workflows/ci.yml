@@ -47,7 +47,7 @@ jobs:
         shell: powershell
         run: installer\build.ps1
       - name: Self-test
-        run: rust\target\release\steadysync-rust.exe --self-test
+        run: rust\target\release\steadysync-cli.exe --self-test
         env:
           STEADYSYNC_TEST_ROOT: ${{ runner.temp }}\CrossDevice
       - name: Install, use, update and uninstall

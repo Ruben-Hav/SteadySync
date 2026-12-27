@@ -1,4 +1,3 @@
--- Compatible with src/SteadySync SQLite state and recovery semantics.
 UPDATE jobs SET source_usn=MAX(source_usn,$usn,COALESCE(next_source_usn,source_usn)),
     next_source_usn=NULL, state=CASE WHEN $quiet=0 AND $cooldown=0 THEN 'pending' ELSE 'retry' END,
     expected_size=NULL,expected_modified_ticks=NULL,partial_bytes=0,temporary_name=NULL,copy_lane=0,

@@ -11,7 +11,7 @@ Studio's Desktop development with C++ tools / Windows SDK. SQLite is compiled
 into the executable; no .NET installation or separate SQLite DLL is needed.
 Dependency versions are recorded in `Cargo.lock`.
 The current MSVC build also imports `VCRUNTIME140.dll`; a target PC needs the
-Microsoft Visual C++ x64 runtime, which is already present on this development PC.
+[Microsoft Visual C++ x64 runtime](https://aka.ms/vs/17/release/vc_redist.x64.exe). The build tools include it.
 
 From the repository root:
 
@@ -78,10 +78,8 @@ so a window can flash. Foreground Ctrl+C requests a durable shutdown.
 `--once` performs one discovery cycle and at most one copy per configured volume.
 `--status` and `--find-job <pattern>` return read-only JSON diagnostics.
 `--open-id-probe <local-file>` checks Windows file-ID resolution without scanning
-a volume. Building the Rust package does not update the startup task. On this PC,
-the installed executable and elevated background logon task were switched to Rust
-on 16 October 2026; see `VALIDATION.md` for the verified deployment and rollback
-snapshot. Building again does not automatically update that installation.
+a volume. Building does not install or update anything; the
+[main README](../README.md#install) has the steps for that.
 
 ## Settings
 
@@ -238,7 +236,7 @@ References: [OneDrive automatic management](https://learn.microsoft.com/en-us/sh
 ## Local memory and throughput benchmark
 
 ```powershell
-$env:STEADYSYNC_TEST_ROOT = 'D:\SteadySync\artifacts\CrossDevice\rust-tests'
+$env:STEADYSYNC_TEST_ROOT = "$PWD\artifacts\CrossDevice\rust-tests"
 .\rust\target\release\steadysync-rust.exe --benchmark
 .\rust\target\release\steadysync-rust.exe --benchmark --tray
 ```
